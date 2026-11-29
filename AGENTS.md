@@ -48,6 +48,7 @@ Do not rely on this file for a full inventory. The detailed public and contribut
 | `crates/openshell-extension-core/` | Extension core | Shared extension identity, JWT claims, bearer-token rotation, and TLS transport primitives |
 | `crates/openshell-gateway/` | Gateway binary composition | Links selected first-party compute drivers into the backend-agnostic server registry |
 | `crates/openshell-sdk/` | Shared client SDK | Async Rust gateway client (gRPC transport, TLS, OIDC refresh, edge tunnel); consumed by CLI, TUI, and `@openshell/sdk` |
+| `crates/openshell-k8s-controller/` | Kubernetes controller | Optional `OpenShellSandbox`, `OpenShellSandboxTemplate`, and `OpenShellProvider` resources applied to a gateway workspace |
 | `crates/openshell-providers/` | Provider management | Credential provider backends |
 | `crates/openshell-spiffe/` | SPIFFE identity types | Dependency-light SPIFFE ID mapping, claim parsing, and the sandbox identity provider interface |
 | `crates/openshell-spire/` | SPIRE adapter | Gateway-owned SPIFFE Broker API client that issues and verifies stable sandbox JWT-SVIDs |
