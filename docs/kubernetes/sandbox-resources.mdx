@@ -1,0 +1,224 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: "Manage Sandboxes with Kubernetes Resources"
+sidebar-title: "Sandbox Resources"
+description: "Declare OpenShell sandboxes, templates, and providers as Kubernetes resources, and deliver them with kubectl, Argo CD, or Flux."
+keywords: "Kubernetes, CRD, Controller, GitOps, Argo CD, Flux, OpenShellSandbox, Workspace Managers"
+position: 8
+---
+
+The OpenShell Kubernetes controller lets you manage sandboxes, templates, and
+providers as Kubernetes resources. You can create and change them with kubectl,
+or deliver them from Git with Argo CD or Flux. The controller calls the
+gateway's public API, the same API that the CLI uses.
+
+<Warning>
+The controller and its resources are experimental. Fields in
+`openshell.ai/v1alpha1` can change.
+</Warning>
+
+## Before You Use It
+
+- **The controller is optional.** The gateway doesn't need it. If you don't
+  install it, nothing changes.
+- **Kubernetes or the gateway API manages each workspace, not both.** The
+  controller maps one namespace to one gateway workspace. In that workspace,
+  you change sandboxes, templates, and providers only with Kubernetes
+  resources; the gateway rejects changes from anyone else. Other workspaces
+  on the same gateway keep working with the CLI and SDKs.
+- **Use it for long-lived agents.** Declare agents you manage by name. If your
+  application creates a sandbox for each user or conversation, create those
+  with the gateway API in another workspace.
+
+## Resources
+
+| Resource | Short name | Gateway object |
+|---|---|---|
+| `OpenShellSandbox` | `ossbx` | A sandbox. |
+| `OpenShellSandboxTemplate` | `ossbxt` | A template family. Each spec change publishes a new revision. |
+| `OpenShellProvider` | `osprov` | A provider. Credentials come from Kubernetes Secrets in the same namespace. |
+
+## Install the Controller
+
+You need a gateway that runs in Kubernetes or that the cluster can reach. See
+[Setup](/kubernetes/setup).
+
+### Make the Controller the Workspace Manager
+
+List the identity that the controller connects with as the manager of its
+workspace. This example uses the gateway chart's client certificate,
+`CN=openshell-client`, for workspace `agents`:
+
+```yaml
+gatewayConfig:
+  openshell.gateway:
+    workspace_managers:
+      agents: ["mtls:openshell-client"]
+```
+
+Upgrade the gateway with these values, then create the workspace:
+
+```shell
+openshell workspace create --name agents
+```
+
+See `workspace_managers` in the
+[gateway configuration reference](/how-it-works/gateways/configuration).
+
+### Store the Controller's Credentials
+
+Run the controller in its own namespace. If it ran in the namespace it
+watches, deleting that namespace would delete the controller before it could
+clean up.
+
+```shell
+kubectl create namespace agents
+kubectl create namespace openshell-controller
+kubectl -n openshell-controller create secret generic gateway-tls \
+  --from-file=ca.crt --from-file=tls.crt --from-file=tls.key
+```
+
+### Install the Chart
+
+Install the chart from `deploy/helm/openshell-k8s-controller` in the
+OpenShell repository:
+
+```shell
+helm install openshell-controller deploy/helm/openshell-k8s-controller \
+  --namespace openshell-controller --wait \
+  --set watchNamespace=agents \
+  --set gateway.url=https://openshell.openshell.svc:8080 \
+  --set gateway.workspace=agents \
+  --set gateway.tls.secretName=gateway-tls
+```
+
+The chart installs the CRDs, RBAC, and a Deployment with leader election. It
+can also create ClusterRoles for platform engineers and developers, which you
+bind in each namespace. For every value, see the
+[chart README](https://github.com/ai-openshell/openshell/tree/main/deploy/helm/openshell-k8s-controller).
+
+## Declare a Sandbox
+
+This example declares a provider, a template, and a sandbox that uses both:
+
+```yaml
+apiVersion: openshell.ai/v1alpha1
+kind: OpenShellProvider
+metadata:
+  name: github
+  namespace: agents
+spec:
+  type: github
+  credentials:
+    - name: GITHUB_TOKEN
+      secretKeyRef:
+        name: github-token
+        key: token
+---
+apiVersion: openshell.ai/v1alpha1
+kind: OpenShellSandboxTemplate
+metadata:
+  name: support-agent
+  namespace: agents
+spec:
+  image: registry.example.com/support-agent:1.0
+  resources:
+    cpu: "2"
+    memory: 4Gi
+---
+apiVersion: openshell.ai/v1alpha1
+kind: OpenShellSandbox
+metadata:
+  name: support-agent
+  namespace: agents
+spec:
+  templateRef:
+    name: support-agent
+  providers: [github]
+```
+
+Apply it and wait for the sandbox:
+
+```shell
+kubectl apply -f support-agent.yaml
+kubectl wait --for=condition=Ready ossbx/support-agent -n agents
+kubectl get ossbx -n agents
+```
+
+The gateway names the sandbox `os-` followed by part of the resource's UID.
+`status.sandboxName` shows the name. Use it with the CLI:
+
+```shell
+openshell sandbox list --workspace agents
+openshell sandbox exec --workspace agents --name os-fd229996bc63413e -- echo hello
+```
+
+To make `agents` the CLI's default workspace, set
+`OPENSHELL_WORKSPACE=agents`.
+
+Instead of `templateRef`, a sandbox can describe its image, environment, and
+resources in `workload`. It can also set `command`, `restartPolicy`,
+`serviceExposures`, and an inline `policy` in the same format as a policy file
+for `openshell sandbox create --policy`.
+
+## Change a Sandbox
+
+You can change these fields on a running sandbox. The gateway sandbox keeps
+its ID:
+
+| Field | Effect |
+|---|---|
+| `providers` | The controller attaches added providers and detaches removed ones. |
+| `policy` | The controller applies the new policy. The gateway accepts changes to network and Cedar rules only. |
+| `stopped` | `true` stops the sandbox, and `false` starts it again. |
+
+The other fields, such as `templateRef`, `workload`, and `command`, can't
+change. To run a different workload, create a new resource. When you change
+an `OpenShellSandboxTemplate`, the controller publishes a new revision. New
+sandboxes use it, and existing sandboxes keep the revision they started with.
+
+## Status
+
+Each resource has a `Ready` condition, `observedGeneration`, `phase`, and
+`reason`. A sandbox also reports `sandboxName`, `sandboxId`,
+`templateRevision`, and `gatewayPhase`.
+
+| Gateway phase | `phase` | `reason` |
+|---|---|---|
+| Provisioning | `Progressing` | `GatewayProgressing` |
+| Ready | `Ready` | `GatewayReady` |
+| Starting, Stopping, Stopped, Suspending, Suspended, or Completed | `Ready` | `Provisioned` |
+| Error or Unknown | `Blocked` | `GatewayNotReady` |
+
+A stopped sandbox stays `Ready`, so stopping and starting it doesn't change
+its health in Argo CD or Flux. `gatewayPhase` shows the gateway's phase. While
+a sandbox changes state, the controller follows the gateway's status stream,
+so `gatewayPhase` updates within seconds. It checks other sandboxes every 2
+minutes; set `settledObservationSeconds` in the chart to change that.
+
+Common blocking reasons:
+
+| Reason | Meaning |
+|---|---|
+| `TemplateNotFound` | No template with the name in `templateRef` exists. |
+| `PolicyInvalid` | The inline policy isn't valid. |
+| `SecretNotFound` | A provider refers to a missing Secret or key. |
+| `CreateRejected` | The gateway refused the sandbox, for example because the controller isn't a manager of the workspace. |
+
+## Delete Resources
+
+When you delete a resource, a finalizer makes the controller delete the
+gateway object first. This also happens when you delete the whole namespace.
+The controller deletes only the gateway sandbox that it created, never another
+sandbox with the same name.
+
+The controller must be running to finish a delete. Don't remove a finalizer
+by hand, because that leaves the gateway object behind.
+
+## Next Steps
+
+- To try the whole setup in a kind cluster, follow the
+  [Kubernetes sandbox walkthrough](https://github.com/ai-openshell/openshell/tree/main/examples/kubernetes-sandbox-crd).
+- To map workspaces to namespaces for sandbox pods, see
+  [Workspaces](/kubernetes/workspaces).
