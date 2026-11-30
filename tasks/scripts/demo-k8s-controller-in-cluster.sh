@@ -5,11 +5,12 @@
 # Part 3 of examples/kubernetes-sandbox-crd: installs everything in one kind
 # cluster and checks it, following the runbook's steps:
 #   1. Create a kind cluster with Cilium as the CNI, so NetworkPolicy is
-#      enforced, and install the Agent Sandbox controller.
+#      enforced, and install cert-manager and the Agent Sandbox controller.
 #   2. Install the OpenShell gateway with its Helm chart and register it with
 #      the CLI through a port-forward.
-#   3. Install the controller in its own namespace, bound to namespace agents
-#      and gateway workspace agents.
+#   3. Issue the controller its own client certificate, install the
+#      controller in its own namespace, bound to namespace agents and gateway
+#      workspace agents, and check that the CLI can't change that workspace.
 #   4. Declare a provider, a template, and a sandbox; wait for all three to be
 #      Ready and run a command in the sandbox.
 #   5. Check that the sandbox's workload pod can't open connections directly,
@@ -35,6 +36,7 @@
 #                          on, from remote upstream)
 #   E2E_CILIUM_VERSION     Cilium version (default: 1.18.1)
 #   E2E_AGENT_SANDBOX_VERSION  Agent Sandbox release (default: v1.0.12)
+#   E2E_CERT_MANAGER_VERSION   cert-manager release (default: v1.18.2)
 #   E2E_ARGOCD=1           also run the Argo CD check
 #   E2E_ARGOCD_VERSION     Argo CD version (default: v3.1.8)
 #   E2E_KEEP_CLUSTER=1     keep the cluster afterward
@@ -49,6 +51,8 @@ RELEASE_VERSION="${E2E_RELEASE:-}"
 CHART_REPO="${E2E_CHART_REPO:-oci://quay.io/ai-openshell/charts}"
 CILIUM_VERSION="${E2E_CILIUM_VERSION:-1.18.1}"
 AGENT_SANDBOX_VERSION="${E2E_AGENT_SANDBOX_VERSION:-v1.0.12}"
+CERT_MANAGER_VERSION="${E2E_CERT_MANAGER_VERSION:-v1.18.2}"
+CONTROLLER_IDENTITY=openshell-k8s-controller
 ARGOCD_VERSION="${E2E_ARGOCD_VERSION:-v3.1.8}"
 CLI="${OPENSHELL_CLI:-openshell}"
 GW=kind
@@ -111,7 +115,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-step "1. Create a kind cluster with Cilium and install Agent Sandbox"
+step "1. Create a kind cluster with Cilium and install cert-manager and Agent Sandbox"
 cat >"${STATE}/kind.yaml" <<'YAML'
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
@@ -123,18 +127,23 @@ created_cluster=1
 run kind create cluster --name "${CLUSTER}" --config "${STATE}/kind.yaml" --kubeconfig "${KUBECONFIG}"
 run cilium install --version "${CILIUM_VERSION}" --wait
 run cilium status --wait --wait-duration 5m >/dev/null
+run kubectl apply -f "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml" >/dev/null
+run kubectl -n cert-manager rollout status deployment --timeout=180s
 run kubectl apply -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${AGENT_SANDBOX_VERSION}/sandbox.yaml"
 run kubectl -n agent-sandbox-system rollout status deployment --timeout=180s
-pass "cluster ${CLUSTER} runs Cilium ${CILIUM_VERSION} and Agent Sandbox ${AGENT_SANDBOX_VERSION}"
+pass "cluster ${CLUSTER} runs Cilium ${CILIUM_VERSION}, cert-manager ${CERT_MANAGER_VERSION}, and Agent Sandbox ${AGENT_SANDBOX_VERSION}"
 
 step "2. Install the gateway and register it with the CLI"
-# Either way, the chart's client certificate is the controller's identity,
-# and it manages workspace ${NAMESPACE}.
+# cert-manager keeps the gateway's CA, so step 3 can issue the controller a
+# certificate of its own. The CLI keeps the chart's client certificate,
+# CN=openshell-client, and can't change workspace ${NAMESPACE}.
 cat >"${STATE}/gateway-values.yaml" <<VALUES
+certManager:
+  enabled: true
 gatewayConfig:
   openshell.gateway:
     workspace_managers:
-      ${NAMESPACE}: ["mtls:openshell-client"]
+      ${NAMESPACE}: ["mtls:${CONTROLLER_IDENTITY}"]
 VALUES
 if [ -n "${RELEASE_VERSION}" ]; then
   run helm install openshell "${CHART_REPO}/openshell" --version "${RELEASE_VERSION}" \
@@ -184,10 +193,40 @@ else
   controller_chart=("${ROOT}/deploy/helm/openshell-k8s-controller"
     --set image.repository=openshell/k8s-controller --set image.tag=demo --set image.pullPolicy=Never)
 fi
+# The gateway chart's CA issuer signs the controller's certificate. The OU is
+# the role that the chart's client certificate also carries.
+kubectl apply -f - <<YAML
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: ${CONTROLLER_IDENTITY}
+  namespace: openshell
+spec:
+  secretName: ${CONTROLLER_IDENTITY}-tls
+  commonName: ${CONTROLLER_IDENTITY}
+  subject:
+    organizationalUnits: [openshell-user]
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages: [client auth, digital signature, key encipherment]
+  issuerRef:
+    name: openshell-ca-issuer
+    kind: Issuer
+YAML
+run kubectl -n openshell wait --for=condition=Ready "certificate/${CONTROLLER_IDENTITY}" --timeout=120s
+CONTROLLER_MTLS="${STATE}/controller-mtls"
+mkdir -p "${CONTROLLER_MTLS}"
+for file in ca.crt tls.crt tls.key; do
+  kubectl -n openshell get secret "${CONTROLLER_IDENTITY}-tls" -o "jsonpath={.data.${file//./\\.}}" \
+    | base64 -d >"${CONTROLLER_MTLS}/${file}"
+done
 run kubectl create namespace "${NAMESPACE}"
 run kubectl create namespace "${CONTROLLER_NAMESPACE}"
 run kubectl -n "${CONTROLLER_NAMESPACE}" create secret generic gateway-tls \
-  --from-file="${MTLS}/ca.crt" --from-file="${MTLS}/tls.crt" --from-file="${MTLS}/tls.key"
+  --from-file="${CONTROLLER_MTLS}/ca.crt" --from-file="${CONTROLLER_MTLS}/tls.crt" \
+  --from-file="${CONTROLLER_MTLS}/tls.key"
+rm -rf "${CONTROLLER_MTLS}"
 run helm install "${RELEASE}" "${controller_chart[@]}" \
   --namespace "${CONTROLLER_NAMESPACE}" --wait \
   --set watchNamespace="${NAMESPACE}" \
@@ -202,7 +241,10 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 leader || fail "the controller didn't take its Lease"
-pass "controller is running in ${CONTROLLER_NAMESPACE} and watches ${NAMESPACE}"
+output="$(os sandbox create --workspace "${NAMESPACE}" --name cli-write-check --detach -- true 2>&1 || true)"
+[[ "${output}" == *"managed by another identity"* ]] \
+  || { echo "${output}" >&2; fail "the CLI created a sandbox in controller-managed workspace ${NAMESPACE}"; }
+pass "controller is running in ${CONTROLLER_NAMESPACE} and watches ${NAMESPACE}; the CLI can't change ${NAMESPACE}"
 
 step "4. Declare a provider, a template, and a sandbox"
 run os provider profile import -f "${ROOT}/providers/github.yaml" --workspace "${NAMESPACE}" >/dev/null

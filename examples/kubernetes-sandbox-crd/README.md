@@ -404,13 +404,17 @@ cilium status --wait
 
 Until Cilium is running, the node reports `NotReady`; that's expected.
 
-### Step 2: install Agent Sandbox
+### Step 2: install cert-manager and Agent Sandbox
 
+The gateway chart's default certificate setup doesn't keep its CA key, so it
+can't issue the controller a certificate of its own. With
+[cert-manager](https://cert-manager.io), the chart keeps a CA issuer that can.
 The gateway creates each sandbox's workload pod through the
-[Agent Sandbox](https://agent-sandbox.sigs.k8s.io) controller, so install it
-first:
+[Agent Sandbox](https://agent-sandbox.sigs.k8s.io) controller. Install both:
 
 ```shell
+kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.18.2/cert-manager.yaml
+kubectl -n cert-manager rollout status deployment
 kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.12/sandbox.yaml
 kubectl -n agent-sandbox-system rollout status deployment
 ```
@@ -418,16 +422,18 @@ kubectl -n agent-sandbox-system rollout status deployment
 ### Step 3: install the gateway
 
 The controller needs a gateway with workspace managers. Install the gateway
-chart, listing the identity that the controller connects with as the manager of
-workspace `agents`. In this walkthrough, the controller uses the chart's client
-certificate, `CN=openshell-client`:
+chart with cert-manager, listing the controller's identity,
+`CN=openshell-k8s-controller`, as the manager of workspace `agents`. You issue
+that certificate in Step 5:
 
 ```shell
 cat > gateway-values.yaml <<'EOF'
+certManager:
+  enabled: true
 gatewayConfig:
   openshell.gateway:
     workspace_managers:
-      agents: ["mtls:openshell-client"]
+      agents: ["mtls:openshell-k8s-controller"]
 EOF
 ```
 
@@ -446,10 +452,12 @@ helm install openshell deploy/helm/openshell -f gateway-values.yaml \
   --set sandboxRuntime.image.tag="$BASE" --set supervisor.image.tag="$BASE"
 ```
 
-The chart generates a certificate authority, a server certificate, and a client
-certificate with `CN=openshell-client`, stored in Secret `openshell-client-tls`.
-The gateway accepts that client certificate as a user. For other ways to
-authenticate users, see [Authentication options](#authentication-options).
+Through cert-manager, the chart creates a certificate authority, a server
+certificate, and a client certificate with `CN=openshell-client`, stored in
+Secret `openshell-client-tls`. The gateway accepts that client certificate as a
+user. You use it with the CLI, so the CLI can read workspace `agents` but can't
+change it. For other ways to authenticate users, see
+[Authentication options](#authentication-options).
 
 ### Step 4: connect the CLI
 
@@ -488,15 +496,47 @@ active one; to switch back, run `openshell gateway select openshell`.
 
 ### Step 5: install the controller
 
+Issue the controller its own client certificate from the gateway chart's CA
+issuer. Give it the same `OU` role as the chart's client certificate:
+
+```shell
+kubectl apply -f - <<'EOF'
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: openshell-k8s-controller
+  namespace: openshell
+spec:
+  secretName: openshell-k8s-controller-tls
+  commonName: openshell-k8s-controller
+  subject:
+    organizationalUnits: [openshell-user]
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages: [client auth, digital signature, key encipherment]
+  issuerRef:
+    name: openshell-ca-issuer
+    kind: Issuer
+EOF
+kubectl -n openshell wait --for=condition=Ready certificate/openshell-k8s-controller
+```
+
 Run the controller in its own namespace, not in the namespace it watches. If it
 ran in `agents`, deleting that namespace would delete the controller before it
-could clean up the gateway sandboxes.
+could clean up the gateway sandboxes. Copy the certificate there:
 
 ```shell
 kubectl create namespace agents
 kubectl create namespace openshell-controller
+CTRL=$(mktemp -d)
+for f in ca.crt tls.crt tls.key; do
+  kubectl -n openshell get secret openshell-k8s-controller-tls \
+    -o "jsonpath={.data.${f//./\\.}}" | base64 -d > "$CTRL/$f"
+done
 kubectl -n openshell-controller create secret generic gateway-tls \
-  --from-file="$MTLS/ca.crt" --from-file="$MTLS/tls.crt" --from-file="$MTLS/tls.key"
+  --from-file="$CTRL/ca.crt" --from-file="$CTRL/tls.crt" --from-file="$CTRL/tls.key"
+rm -rf "$CTRL"
 
 IMAGE_TAG=demo tasks/scripts/build-k8s-controller-image.sh
 kind load docker-image openshell/k8s-controller:demo --name openshell-e2e
@@ -514,6 +554,14 @@ kubectl -n openshell-controller logs deployment/openshell-controller-openshell-k
 The controller reaches the gateway through its in-cluster Service,
 `openshell.openshell.svc`, which the gateway's server certificate includes. The
 log shows that the controller took its leader Lease.
+
+Check that the CLI can't change the workspace:
+
+```shell
+openshell -g kind sandbox create --workspace agents --name cli-write-check --detach -- true
+```
+
+The gateway rejects it: "this workspace is managed by another identity".
 
 ### Step 6: declare a sandbox
 
@@ -646,13 +694,14 @@ kind delete cluster --name openshell-e2e --kubeconfig "$KUBECONFIG"
 ### Authentication options
 
 The chart's client certificate is enough for a throwaway cluster, but everyone
-who has it is the same user, and the controller in this part reuses it. For a
+who has it is the same user. The controller in this part has its own
+certificate, so the gateway can tell it from the CLI. For a
 shared cluster, pick one of the gateway's other user authentication models,
 described in [Access Control](https://docs.nvidia.com/openshell/latest/kubernetes/access-control):
 
 | Option | How it works | What it means for the controller |
 | :- | :- | :- |
-| Client certificates (this part) | The gateway maps each verified client certificate to a user. | Issue the controller its own certificate, so the gateway can tell it from people and, with workspace managers, allow only it to change sandboxes. The chart's certificate authority key isn't kept, so issue certificates from your own CA, as Part 2 does. |
+| Client certificates (this part) | The gateway maps each verified client certificate to a user. | Issue the controller its own certificate, so the gateway can tell it from people and, with workspace managers, allow only it to change sandboxes. Issue it from the chart's cert-manager CA issuer, as this part does, or from your own CA, as Part 2 does. Never give the controller's certificate to a person or another tool. |
 | OIDC | The gateway validates a bearer token from an identity provider, such as Keycloak, Microsoft Entra ID, or Okta, and maps its roles to OpenShell roles. Set `gatewayConfig.openshell.gateway.oidc.issuer` and `audience` on the gateway chart. | The controller reads a bearer token from a file (`gateway.token.secretName` on its chart) and reloads it when it changes, but it can't request tokens itself. Something else must refresh the Secret before the token expires, such as a job that runs the client credentials flow. Built-in client credentials support is a follow-up. |
 | A trusted access proxy | A proxy such as Cloudflare Access, ngrok, or a corporate SSO gateway authenticates callers, and the gateway accepts every call it forwards (`server.disableTls=true` and `allow_unauthenticated_users=true`). | Point the controller at the gateway's in-cluster Service, which bypasses the proxy. The gateway then can't tell the controller from anyone else, so workspace managers can't protect the controller's sandboxes. Use this only when the gateway is unreachable except through the proxy. |
 

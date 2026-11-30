@@ -44,17 +44,51 @@ The controller and its resources are experimental. Fields in
 You need a gateway that runs in Kubernetes or that the cluster can reach. See
 [Setup](/kubernetes/setup).
 
+### Give the Controller Its Own Identity
+
+The controller needs a client certificate that no person or other tool uses.
+The gateway allows changes from any caller with the manager's identity, so if
+your CLI shares the controller's certificate, the CLI can change the workspace
+too.
+
+The gateway chart's default certificate setup doesn't keep its CA key. To sign
+another client certificate, install the gateway chart with
+`certManager.enabled=true`, then request a certificate from its CA issuer:
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: openshell-k8s-controller
+  namespace: openshell
+spec:
+  secretName: openshell-k8s-controller-tls
+  commonName: openshell-k8s-controller
+  subject:
+    organizationalUnits: [openshell-user]
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages: [client auth, digital signature, key encipherment]
+  issuerRef:
+    name: openshell-ca-issuer
+    kind: Issuer
+```
+
+The issuer is named after the gateway release, `<release>-ca-issuer`. If you
+manage the gateway's client CA yourself, sign the certificate with that CA
+instead.
+
 ### Make the Controller the Workspace Manager
 
-List the identity that the controller connects with as the manager of its
-workspace. This example uses the gateway chart's client certificate,
-`CN=openshell-client`, for workspace `agents`:
+List the controller's certificate CN as the manager of its workspace. This
+example uses workspace `agents`:
 
 ```yaml
 gatewayConfig:
   openshell.gateway:
     workspace_managers:
-      agents: ["mtls:openshell-client"]
+      agents: ["mtls:openshell-k8s-controller"]
 ```
 
 Upgrade the gateway with these values, then create the workspace:
@@ -63,6 +97,8 @@ Upgrade the gateway with these values, then create the workspace:
 openshell workspace create --name agents
 ```
 
+Set the manager before the workspace has sandboxes, templates, or providers.
+The gateway refuses to start if the list changes while the workspace has any.
 See `workspace_managers` in the
 [gateway configuration reference](/how-it-works/gateways/configuration).
 
@@ -70,14 +106,22 @@ See `workspace_managers` in the
 
 Run the controller in its own namespace. If it ran in the namespace it
 watches, deleting that namespace would delete the controller before it could
-clean up.
+clean up. Copy the certificate from the gateway namespace:
 
 ```shell
 kubectl create namespace agents
 kubectl create namespace openshell-controller
+for f in ca.crt tls.crt tls.key; do
+  kubectl -n openshell get secret openshell-k8s-controller-tls \
+    -o "jsonpath={.data.${f//./\\.}}" | base64 -d > "$f"
+done
 kubectl -n openshell-controller create secret generic gateway-tls \
   --from-file=ca.crt --from-file=tls.crt --from-file=tls.key
+rm ca.crt tls.crt tls.key
 ```
+
+When cert-manager renews the certificate, copy it again. The controller
+reloads the files without a restart.
 
 ### Install the Chart
 

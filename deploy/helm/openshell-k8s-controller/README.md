@@ -29,7 +29,11 @@ The chart installs:
 ## Before you install
 
 1. Issue a client certificate for the controller from the gateway's client CA,
-   and list its identity as the workspace manager in the gateway's
+   and don't use it for anything else. If people or other tools share it, they
+   can change the workspace too. With the gateway chart, set
+   `certManager.enabled=true` and request the certificate from its
+   `<release>-ca-issuer` Issuer. List the certificate's identity as the
+   workspace manager in the gateway's
    `[openshell.gateway.workspace_managers]` table. For example, for a
    certificate with the common name `openshell-k8s-controller`:
 
@@ -38,8 +42,7 @@ The chart installs:
    agents = ["mtls:openshell-k8s-controller"]
    ```
 
-2. Create the gateway workspace, and make the controller's identity a
-   workspace admin.
+2. Create the gateway workspace.
 
 3. Install the release in its own namespace, not in the namespace it watches.
    If it ran in the watched namespace, deleting that namespace would delete the
