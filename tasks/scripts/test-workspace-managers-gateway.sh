@@ -166,7 +166,9 @@ start_gateway() {
 
 # ---------------------------------------------------------------------------
 step "Set up: build the gateway and CLI, issue three client identities"
-cargo build -q -p openshell-gateway --bin openshell-gateway -p openshell-cli \
+# The gateway launches the Docker driver from a binary next to its own.
+cargo build -q -p openshell-gateway -p openshell-cli -p openshell-driver-docker \
+  --bin openshell-gateway --bin openshell --bin openshell-driver-docker \
   --manifest-path "${ROOT}/Cargo.toml"
 # generate-certs also copies client certificates into the CLI's configuration
 # directory; isolate it so the user's real CLI configuration is never touched.
@@ -183,6 +185,10 @@ start_gateway || fail "gateway exited during startup"
 pass "gateway listening on 127.0.0.1:${PORT}; workspace managers: the controller and agent-executor"
 
 step "1. A user who isn't a manager can't create a sandbox"
+output="$(as cli workspace get default 2>&1)" || fail "workspace get failed: ${output}"
+[[ "${output}" == *"mtls:openshell-k8s-controller, mtls:agent-executor"* ]] \
+  || fail "workspace get doesn't show the managers: ${output}"
+pass "workspace get shows the managers to every user"
 if output="$(as cli sandbox create --name cli-made --no-tty -- true 2>&1)"; then
   fail "a non-manager created a sandbox"
 fi

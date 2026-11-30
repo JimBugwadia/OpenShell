@@ -165,6 +165,7 @@ pub(super) async fn handle_create_workspace(
         }),
         status: Some(WorkspaceStatus {
             phase: WorkspacePhase::Active.into(),
+            managers: Vec::new(),
         }),
     };
 
@@ -209,7 +210,7 @@ pub(super) async fn handle_create_workspace(
     }
 
     Ok(Response::new(CreateWorkspaceResponse {
-        workspace: Some(workspace),
+        workspace: Some(with_managers(state, workspace)),
     }))
 }
 
@@ -239,8 +240,21 @@ pub(super) async fn handle_get_workspace(
         .ok_or_else(|| Status::not_found("workspace not found"))?;
 
     Ok(Response::new(GetWorkspaceResponse {
-        workspace: Some(workspace),
+        workspace: Some(with_managers(state, workspace)),
     }))
+}
+
+/// Report the configured `workspace_managers` for `workspace` in its status.
+/// The list comes from the gateway configuration, so it's never stored.
+fn with_managers(state: &ServerState, mut workspace: Workspace) -> Workspace {
+    let managers = state
+        .config
+        .workspace_managers
+        .get(workspace.object_name())
+        .cloned()
+        .unwrap_or_default();
+    workspace.status.get_or_insert_with(Default::default).managers = managers;
+    workspace
 }
 
 pub(super) async fn handle_list_workspaces(
@@ -283,7 +297,11 @@ pub(super) async fn handle_list_workspaces(
     let next_page_token = pagination.next_object_token(page.next_cursor.as_ref());
 
     Ok(Response::new(ListWorkspacesResponse {
-        workspaces: page.messages,
+        workspaces: page
+            .messages
+            .into_iter()
+            .map(|workspace| with_managers(state, workspace))
+            .collect(),
         next_page_token,
     }))
 }
@@ -340,6 +358,7 @@ pub(super) async fn handle_delete_workspace(
                 }
                 w.status = Some(WorkspaceStatus {
                     phase: WorkspacePhase::Terminating.into(),
+                    managers: Vec::new(),
                 });
             })
             .await;
@@ -753,6 +772,81 @@ mod tests {
         let meta = ws.metadata.as_ref().unwrap();
         assert_eq!(meta.name, "fetch-me");
         assert_eq!(meta.labels.get("team").map(String::as_str), Some("infra"));
+    }
+
+    #[tokio::test]
+    async fn workspace_reads_report_configured_managers() {
+        let mut state = test_server_state().await;
+        Arc::get_mut(&mut state)
+            .expect("unique state")
+            .config
+            .workspace_managers = std::collections::BTreeMap::from([(
+            "agents".to_string(),
+            vec!["mtls:openshell-k8s-controller".to_string()],
+        )]);
+        let created = handle_create_workspace(
+            &state,
+            Request::new(CreateWorkspaceRequest {
+                request_id: String::new(),
+                name: "agents".to_string(),
+                labels: HashMap::new(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .workspace
+        .unwrap();
+        let expected = vec!["mtls:openshell-k8s-controller".to_string()];
+        assert_eq!(created.status.unwrap().managers, expected);
+
+        let managers = |name: &str| {
+            let state = state.clone();
+            let name = name.to_string();
+            async move {
+                handle_get_workspace(&state, authed_request(GetWorkspaceRequest { name }))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .workspace
+                    .unwrap()
+                    .status
+                    .unwrap()
+                    .managers
+            }
+        };
+        assert_eq!(managers("agents").await, expected);
+        assert!(managers("default").await.is_empty());
+
+        let listed = handle_list_workspaces(
+            &state,
+            authed_request(ListWorkspacesRequest {
+                page_size: 0,
+                page_token: String::new(),
+                label_selector: String::new(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .workspaces;
+        for workspace in listed {
+            let want: &[String] = if workspace.object_name() == "agents" {
+                &expected
+            } else {
+                &[]
+            };
+            assert_eq!(workspace.status.unwrap().managers, want);
+        }
+
+        // The list comes from configuration, so the stored record has none.
+        let stored: Workspace = state
+            .store
+            .get_message_by_name("", "agents")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.status.unwrap().managers.is_empty());
     }
 
     #[tokio::test]

@@ -232,6 +232,7 @@ fn workspace_proto(name: &str, phase: proto::datamodel::v1::WorkspacePhase) -> p
         }),
         status: Some(proto::datamodel::v1::WorkspaceStatus {
             phase: phase.into(),
+            managers: Vec::new(),
         }),
     }
 }

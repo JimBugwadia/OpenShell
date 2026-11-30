@@ -755,6 +755,9 @@ This setting is experimental and supports the Kubernetes controller.
 agents = ["mtls:openshell-k8s-controller"]
 ```
 
+To see a workspace's managers, run `openshell workspace get <name>`. The
+`Managers` line lists them; it's missing when the workspace has none.
+
 Write each identity as `<provider>:<subject>`. The subject is the client
 certificate CN for `mtls` and `operator`, and the token's `sub` claim for
 `oidc` and `cloudflare_access`. The gateway rejects identities without one of

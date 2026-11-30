@@ -77,6 +77,12 @@ enum WorkspacePhase {
 // Status of a workspace.
 message WorkspaceStatus {
   WorkspacePhase phase = 1;
+
+  // Identities that the gateway's `workspace_managers` setting allows to
+  // change this workspace's sandboxes, workload templates, and providers,
+  // written as `<provider>:<subject>`. Empty when any authorized caller can.
+  // The gateway fills it in when it returns a workspace and doesn't store it.
+  repeated string managers = 2;
 }
 
 // Workspace resource. A hard isolation boundary for sandboxes, providers, and

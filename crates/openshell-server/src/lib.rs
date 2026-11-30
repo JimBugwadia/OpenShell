@@ -2889,6 +2889,7 @@ pub(crate) async fn ensure_default_workspace(store: &Store) -> Result<()> {
         }),
         status: Some(openshell_core::proto::datamodel::v1::WorkspaceStatus {
             phase: openshell_core::proto::datamodel::v1::WorkspacePhase::Active.into(),
+            managers: Vec::new(),
         }),
     };
 

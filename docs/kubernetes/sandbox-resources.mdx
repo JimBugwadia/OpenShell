@@ -91,11 +91,15 @@ gatewayConfig:
       agents: ["mtls:openshell-k8s-controller"]
 ```
 
-Upgrade the gateway with these values, then create the workspace:
+Upgrade the gateway with these values, then create the workspace and check its
+managers:
 
 ```shell
 openshell workspace create --name agents
+openshell workspace get agents
 ```
+
+The output includes `Managers: mtls:openshell-k8s-controller`.
 
 Set the manager before the workspace has sandboxes, templates, or providers.
 The gateway refuses to start if the list changes while the workspace has any.

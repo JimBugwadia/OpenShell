@@ -5361,6 +5361,10 @@ pub async fn workspace_get(server: &str, name: &str, output: &str, tls: &TlsOpti
             );
         }
     }
+    let managers = workspace_managers(&workspace);
+    if !managers.is_empty() {
+        println!("  {} {}", "Managers:".dimmed(), managers.join(", "));
+    }
 
     Ok(())
 }
@@ -5676,7 +5680,20 @@ fn workspace_to_json(workspace: &openshell_core::proto::Workspace) -> serde_json
         "status".to_string(),
         serde_json::json!(workspace_phase_str(workspace)),
     );
+    let managers = workspace_managers(workspace);
+    if !managers.is_empty() {
+        obj.insert("managers".to_string(), serde_json::json!(managers));
+    }
     serde_json::Value::Object(obj)
+}
+
+/// Identities that the gateway allows to change the workspace's sandboxes,
+/// templates, and providers; empty when any authorized caller can.
+fn workspace_managers(workspace: &openshell_core::proto::Workspace) -> &[String] {
+    workspace
+        .status
+        .as_ref()
+        .map_or(&[], |status| status.managers.as_slice())
 }
 
 pub fn git_repo_root(local_path: &Path) -> Result<PathBuf> {

@@ -350,7 +350,7 @@ conversation with the existing sandbox API), `openshell-cli` (an ordinary user),
 
 | Step | What happens | Point out |
 | :- | :- | :- |
-| 1 | `openshell-cli` tries `sandbox create` | Rejected: "this workspace is managed by another identity" |
+| 1 | `openshell-cli` runs `workspace get default`, then tries `sandbox create` | `Managers:` lists both managers; the create is rejected: "this workspace is managed by another identity" |
 | 2 | `openshell-k8s-controller` creates `managed-1` | The sandbox records `internal.openshell.ai/workspace-manager: mtls:openshell-k8s-controller` and the list in effect |
 | 3 | `openshell-cli` lists, then tries `delete` and `stop` | Reading works; changes are rejected |
 | 4 | The gateway restarts with an extra manager in the list | It refuses to start while sandboxes exist, and starts again with the original list |
