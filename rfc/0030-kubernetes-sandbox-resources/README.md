@@ -115,9 +115,11 @@ graph LR
   gateway outside Kubernetes works unchanged.
 - **It uses only the public API.** The controller calls the same gRPC methods
   as the CLI. It has no access to the gateway database or the compute driver.
-- **It has its own identity.** It authenticates with its own client
-  certificate, separate from every user's, so the gateway can tell its calls
-  apart.
+- **It has its own identity.** It authenticates to the gateway with its own
+  mTLS client certificate, `CN=openshell-k8s-controller`, separate from every
+  user's, so the gateway can tell its calls apart. Its Kubernetes
+  ServiceAccount is used only for the Kubernetes API; the gateway doesn't see
+  it.
 - **It runs separately from the gateway.** It's a Rust Deployment with
   Lease-based leader election, packaged as a standalone Helm chart rather than
   a sub-chart of the gateway chart. It can run in the gateway's cluster or in
@@ -241,6 +243,14 @@ workspace_provisioners = ["mtls:openshell-k8s-controller"]
 # and providers.
 agents = ["mtls:openshell-k8s-controller"]
 ```
+
+Each identity is written as `<provider>:<subject>`, the form the gateway's
+authentication already produces. The subject is the client certificate CN for
+`mtls`, and the token's `sub` claim for `oidc`. So
+`mtls:openshell-k8s-controller` means "a caller that presented a client
+certificate, issued by the gateway's CA, with `CN=openshell-k8s-controller`".
+It isn't a Kubernetes ServiceAccount; see [Open questions](#open-questions)
+for that option.
 
 In a managed workspace, only its managers can create, delete, stop, start,
 suspend, resume, or update sandboxes; attach or detach providers; expose
