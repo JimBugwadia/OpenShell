@@ -274,7 +274,7 @@ Common blocking reasons:
 | `PolicyInvalid` | The inline policy isn't valid. |
 | `SecretNotFound` | A provider refers to a missing Secret or key. |
 | `SecretsForbidden` | The controller has no RoleBinding to read Secrets in the namespace. |
-| `WorkspaceConflict` | Another namespace, labeled earlier, uses the same workspace. |
+| `WorkspaceConflict` | Another namespace, created earlier, uses the same workspace. |
 | `WorkspaceUnavailable` | The controller can't find or create the workspace on the gateway. |
 | `NamespaceNotEnabled` | The namespace lost its `openshell.ai/workspace` label. |
 | `CreateRejected` | The gateway refused the sandbox, for example because the controller isn't a manager of the workspace. |

@@ -19,7 +19,7 @@ pub const WORKSPACE_LABEL: &str = "openshell.ai/workspace";
 pub enum Problem {
     /// The label value isn't a valid workspace name.
     InvalidWorkspace,
-    /// Another namespace labeled earlier maps to the same workspace.
+    /// Another namespace, created earlier, maps to the same workspace.
     WorkspaceConflict,
     /// The controller couldn't find or create the workspace on the gateway.
     WorkspaceUnavailable,
