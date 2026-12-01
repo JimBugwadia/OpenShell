@@ -28,7 +28,11 @@ fi
 case "${1:-}" in
   get)
     case "${2:-}" in
-      namespace|crd/openshellsandboxes.openshell.ai)
+      namespace)
+        printf '%s' "${MOCK_WORKSPACE_LABEL-${OPENSHELL_CONTROLLER_WORKSPACE}}"
+        exit 0
+        ;;
+      crd/openshellsandboxes.openshell.ai)
         exit 0
         ;;
       openshellsandboxes)
@@ -101,6 +105,23 @@ if ! grep -Fq "namespace guard-test is not empty" "${work}/existing.out"; then
 fi
 if grep -Eq 'cargo build|controller launch|kubectl create' "${MOCK_LOG}"; then
   echo "FAIL: existing-CR case performed work after detecting a non-empty namespace." >&2
+  cat "${MOCK_LOG}" >&2
+  exit 1
+fi
+
+: >"${MOCK_LOG}"
+if MOCK_EXISTING_CR=0 MOCK_WORKSPACE_LABEL=other bash "${ROOT}/tasks/scripts/test-k8s-controller-gateway-smoke.sh" \
+  >"${work}/unlabeled.out" 2>&1; then
+  echo "FAIL: smoke script accepted a namespace labeled for another workspace." >&2
+  exit 1
+fi
+if ! grep -Fq "isn't labeled openshell.ai/workspace=default" "${work}/unlabeled.out"; then
+  echo "FAIL: unlabeled case did not report the namespace label guard." >&2
+  cat "${work}/unlabeled.out" >&2
+  exit 1
+fi
+if grep -Eq 'cargo build|controller launch|kubectl create' "${MOCK_LOG}"; then
+  echo "FAIL: unlabeled case performed work after detecting a missing label." >&2
   cat "${MOCK_LOG}" >&2
   exit 1
 fi

@@ -42,13 +42,14 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 {{- end }}
 
-{{- define "openshell-k8s-controller.watchNamespace" -}}
-{{- default .Release.Namespace .Values.watchNamespace }}
-{{- end }}
-
 {{- define "openshell-k8s-controller.validate" -}}
 {{- $_ := required "gateway.url is required" .Values.gateway.url }}
-{{- $_ := required "gateway.workspace is required" .Values.gateway.workspace }}
+{{- if or .Values.watchNamespace .Values.gateway.workspace }}
+{{- fail "watchNamespace and gateway.workspace were removed: label each namespace openshell.ai/workspace=<workspace> instead, and list it in secretsNamespaces" }}
+{{- end }}
+{{- if has .Release.Namespace .Values.secretsNamespaces }}
+{{- fail "don't list the release namespace in secretsNamespaces; run the controller in its own namespace" }}
+{{- end }}
 {{- if and (gt (int .Values.replicaCount) 1) (not .Values.leaderElection.enabled) }}
 {{- fail "replicaCount above 1 requires leaderElection.enabled" }}
 {{- end }}

@@ -44,9 +44,12 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
-            - --namespace={{ include "openshell-k8s-controller.watchNamespace" . }}
-            - --workspace={{ .Values.gateway.workspace }}
             - --gateway={{ .Values.gateway.url }}
+            - --namespace-resync-seconds={{ .Values.namespaceResyncSeconds }}
+            - --health-port={{ .Values.healthPort }}
+            {{- with .Values.namespaceSelector }}
+            - --namespace-selector={{ . }}
+            {{- end }}
             - --max-concurrent-reconciles={{ .Values.maxConcurrentReconciles }}
             - --report-gateway-phase={{ .Values.reportGatewayPhase }}
             - --settled-observation-seconds={{ .Values.settledObservationSeconds }}
@@ -69,6 +72,16 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+          ports:
+            - name: health
+              containerPort: {{ .Values.healthPort }}
+          # Not ready while the controller lacks permissions in an opted-in
+          # namespace or can't reach the gateway; the body names the problem.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 10
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:

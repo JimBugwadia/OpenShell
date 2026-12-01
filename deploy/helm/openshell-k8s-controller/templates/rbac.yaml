@@ -3,14 +3,15 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 */ -}}
 {{- $fullname := include "openshell-k8s-controller.fullname" . }}
-{{- $watch := include "openshell-k8s-controller.watchNamespace" . }}
+{{- $secretsRole := printf "%s-%s-secrets" $fullname .Release.Namespace }}
 {{- /*
 The OpenShell resources are granted through a ClusterRoleBinding, not a
-RoleBinding in the watched namespace. Deleting a namespace deletes its
-RoleBindings in no particular order; if the binding went first, the controller
-could no longer remove its finalizers and the namespace would never finish
-deleting. The binding covers only openshell.ai resources, and the controller
-still watches only its own namespace.
+RoleBinding in each namespace. Deleting a namespace deletes its RoleBindings
+in no particular order; if the binding went first, the controller could no
+longer remove its finalizers and the namespace would never finish deleting.
+The binding covers only openshell.ai resources and listing namespaces; the
+controller applies resources only in namespaces labeled
+openshell.ai/workspace.
 */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -19,6 +20,9 @@ metadata:
   labels:
     {{- include "openshell-k8s-controller.labels" . | nindent 4 }}
 rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["list"]
   - apiGroups: ["openshell.ai"]
     resources: ["openshellsandboxes", "openshellproviders"]
     verbs: ["list", "watch", "patch"]
@@ -49,36 +53,39 @@ roleRef:
 ---
 {{- /*
 Providers reference credentials in Secrets. The controller reads them and sends
-their values to the gateway; it never writes Secrets. Deleting resources needs
-no Secrets, so this grant can stay in the watched namespace.
+their values to the gateway; it never writes Secrets. This ClusterRole has no
+ClusterRoleBinding: a RoleBinding grants it in one namespace at a time, so the
+controller reads Secrets only where you allow it. Deleting resources needs no
+Secrets, so a namespace being deleted can lose its RoleBinding first.
 */}}
 apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
+kind: ClusterRole
 metadata:
-  name: {{ $fullname }}
-  namespace: {{ $watch }}
+  name: {{ $secretsRole }}
   labels:
     {{- include "openshell-k8s-controller.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch"]
+{{- range .Values.secretsNamespaces }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ $fullname }}
-  namespace: {{ $watch }}
+  namespace: {{ . }}
   labels:
-    {{- include "openshell-k8s-controller.labels" . | nindent 4 }}
+    {{- include "openshell-k8s-controller.labels" $ | nindent 4 }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "openshell-k8s-controller.serviceAccountName" . }}
-    namespace: {{ .Release.Namespace }}
+    name: {{ include "openshell-k8s-controller.serviceAccountName" $ }}
+    namespace: {{ $.Release.Namespace }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: {{ $fullname }}
+  kind: ClusterRole
+  name: {{ $secretsRole }}
+{{- end }}
 {{- if .Values.leaderElection.enabled }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

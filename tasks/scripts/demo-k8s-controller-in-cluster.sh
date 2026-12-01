@@ -9,8 +9,13 @@
 #   2. Install the OpenShell gateway with its Helm chart and register it with
 #      the CLI through a port-forward.
 #   3. Issue the controller its own client certificate, install the
-#      controller in its own namespace, bound to namespace agents and gateway
-#      workspace agents, and check that the CLI can't change that workspace.
+#      controller in its own namespace, opt in namespace agents with the
+#      openshell.ai/workspace label, and check that the controller created
+#      workspace agents as its manager and the CLI can't change it.
+#   3a. Check the other namespace cases: a resource in a namespace without
+#      the label is rejected, a second labeled namespace gets its own
+#      workspace, a missing Secrets RoleBinding shows in provider status and
+#      readiness, and two namespaces can't share a workspace.
 #   4. Declare a provider, a template, and a sandbox; wait for all three to be
 #      Ready and run a command in the sandbox.
 #   5. Check that the sandbox's workload pod can't open connections directly,
@@ -135,15 +140,15 @@ pass "cluster ${CLUSTER} runs Cilium ${CILIUM_VERSION}, cert-manager ${CERT_MANA
 
 step "2. Install the gateway and register it with the CLI"
 # cert-manager keeps the gateway's CA, so step 3 can issue the controller a
-# certificate of its own. The CLI keeps the chart's client certificate,
-# CN=openshell-client, and can't change workspace ${NAMESPACE}.
+# certificate of its own. The controller becomes the manager of each
+# workspace it creates. The CLI keeps the chart's client certificate,
+# CN=openshell-client, and can't change those workspaces.
 cat >"${STATE}/gateway-values.yaml" <<VALUES
 certManager:
   enabled: true
 gatewayConfig:
   openshell.gateway:
-    workspace_managers:
-      ${NAMESPACE}: ["mtls:${CONTROLLER_IDENTITY}"]
+    workspace_provisioners: ["mtls:${CONTROLLER_IDENTITY}"]
 VALUES
 if [ -n "${RELEASE_VERSION}" ]; then
   run helm install openshell "${CHART_REPO}/openshell" --version "${RELEASE_VERSION}" \
@@ -180,10 +185,9 @@ run env OPENSHELL_LOCAL_TLS_DIR="${STATE}/no-local-tls" \
   "${CLI}" gateway add "https://127.0.0.1:${PORT}" --local --name "${GW}" >/dev/null
 status="$(os status 2>&1 || true)"
 grep -q "Status: Connected" <<<"${status}" || { echo "${status}" >&2; fail "the CLI can't connect to the gateway"; }
-run os workspace create --name "${NAMESPACE}"
 pass "gateway $(awk '/Version:/ {print $2}' <<<"${status}") is Connected through 127.0.0.1:${PORT}"
 
-step "3. Install the controller in ${CONTROLLER_NAMESPACE}, bound to ${NAMESPACE}"
+step "3. Install the controller in ${CONTROLLER_NAMESPACE} and opt in namespace ${NAMESPACE}"
 if [ -n "${RELEASE_VERSION}" ]; then
   controller_chart=("${CHART_REPO}/openshell-k8s-controller" --version "${RELEASE_VERSION}")
 else
@@ -222,6 +226,7 @@ for file in ca.crt tls.crt tls.key; do
     | base64 -d >"${CONTROLLER_MTLS}/${file}"
 done
 run kubectl create namespace "${NAMESPACE}"
+run kubectl label namespace "${NAMESPACE}" "openshell.ai/workspace=${NAMESPACE}"
 run kubectl create namespace "${CONTROLLER_NAMESPACE}"
 run kubectl -n "${CONTROLLER_NAMESPACE}" create secret generic gateway-tls \
   --from-file="${CONTROLLER_MTLS}/ca.crt" --from-file="${CONTROLLER_MTLS}/tls.crt" \
@@ -229,9 +234,8 @@ run kubectl -n "${CONTROLLER_NAMESPACE}" create secret generic gateway-tls \
 rm -rf "${CONTROLLER_MTLS}"
 run helm install "${RELEASE}" "${controller_chart[@]}" \
   --namespace "${CONTROLLER_NAMESPACE}" --wait \
-  --set watchNamespace="${NAMESPACE}" \
+  --set "secretsNamespaces={${NAMESPACE}}" \
   --set gateway.url=https://openshell.openshell.svc:8080 \
-  --set gateway.workspace="${NAMESPACE}" \
   --set gateway.tls.secretName=gateway-tls
 # Read whole outputs before matching: with pipefail, grep -q can fail a
 # pipeline by closing it early.
@@ -241,10 +245,79 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 leader || fail "the controller didn't take its Lease"
+# The controller creates the workspace and becomes its manager.
+managed() { [[ "$(os workspace get "$1" 2>&1)" == *"Managers: mtls:${CONTROLLER_IDENTITY}"* ]]; }
+wait_managed() {
+  for _ in $(seq 1 60); do
+    managed "$1" && return 0
+    sleep 2
+  done
+  os workspace get "$1" >&2 || true
+  fail "the controller didn't create workspace $1 as its manager"
+}
+wait_managed "${NAMESPACE}"
 output="$(os sandbox create --workspace "${NAMESPACE}" --name cli-write-check --detach -- true 2>&1 || true)"
 [[ "${output}" == *"managed by another identity"* ]] \
   || { echo "${output}" >&2; fail "the CLI created a sandbox in controller-managed workspace ${NAMESPACE}"; }
-pass "controller is running in ${CONTROLLER_NAMESPACE} and watches ${NAMESPACE}; the CLI can't change ${NAMESPACE}"
+pass "controller created workspace ${NAMESPACE} as its manager; the CLI can't change it"
+
+step "3a. Check namespaces that aren't opted in, a second namespace, and a conflict"
+sandbox_in() {
+  printf 'apiVersion: openshell.ai/v1alpha1\nkind: OpenShellSandbox\nmetadata:\n  name: probe\n  namespace: %s\nspec: {}\n' "$1"
+}
+run kubectl create namespace unlabeled
+output="$(sandbox_in unlabeled | kubectl apply -f - 2>&1 || true)"
+[[ "${output}" == *"has no valid openshell.ai/workspace label"* ]] \
+  || { echo "${output}" >&2; fail "a sandbox in an unlabeled namespace was accepted"; }
+pass "a sandbox in a namespace without the label is rejected when applied"
+
+# A second team opts in a namespace without a Secrets RoleBinding.
+run kubectl create namespace team-b
+run kubectl label namespace team-b openshell.ai/workspace=team-b
+wait_managed team-b
+run os provider profile import -f "${ROOT}/providers/github.yaml" --workspace team-b >/dev/null
+run kubectl create secret generic github-token -n team-b --from-literal=token=demo-not-a-real-token
+kubectl apply -f - <<YAML
+apiVersion: openshell.ai/v1alpha1
+kind: OpenShellProvider
+metadata:
+  name: github
+  namespace: team-b
+spec:
+  type: github
+  credentials:
+    - name: GITHUB_TOKEN
+      secretKeyRef:
+        name: github-token
+        key: token
+YAML
+run kubectl wait --for=jsonpath='{.status.reason}'=SecretsForbidden osprov/github -n team-b --timeout=120s
+run kubectl -n "${CONTROLLER_NAMESPACE}" wait --for=condition=Ready=false pod \
+  -l app.kubernetes.io/instance="${RELEASE}" --timeout=60s
+pass "without a RoleBinding, the provider reports SecretsForbidden and the controller isn't ready"
+run kubectl create rolebinding "${DEPLOYMENT}" -n team-b \
+  --clusterrole="${DEPLOYMENT}-${CONTROLLER_NAMESPACE}-secrets" \
+  --serviceaccount="${CONTROLLER_NAMESPACE}:${DEPLOYMENT}"
+run kubectl wait --for=condition=Ready osprov/github -n team-b --timeout=120s
+run kubectl -n "${CONTROLLER_NAMESPACE}" wait --for=condition=Ready pod \
+  -l app.kubernetes.io/instance="${RELEASE}" --timeout=60s
+pass "after the RoleBinding, the provider is Ready in workspace team-b and the controller is ready"
+
+# A namespace labeled later can't take an existing namespace's workspace.
+run kubectl create namespace team-b-copy
+run kubectl label namespace team-b-copy openshell.ai/workspace=team-b
+kubectl apply -f - <<YAML
+apiVersion: openshell.ai/v1alpha1
+kind: OpenShellSandboxTemplate
+metadata:
+  name: copy
+  namespace: team-b-copy
+spec:
+  image: nvcr.io/nvidia/base/ubuntu:24.04
+YAML
+run kubectl wait --for=jsonpath='{.status.reason}'=WorkspaceConflict ossbxt/copy -n team-b-copy --timeout=120s
+pass "a second namespace for workspace team-b reports WorkspaceConflict"
+run kubectl delete namespace unlabeled team-b team-b-copy --timeout=300s
 
 step "4. Declare a provider, a template, and a sandbox"
 run os provider profile import -f "${ROOT}/providers/github.yaml" --workspace "${NAMESPACE}" >/dev/null

@@ -5,20 +5,26 @@
 
 This chart runs the OpenShell Kubernetes controller as a Deployment. The
 controller watches `OpenShellSandbox`, `OpenShellSandboxTemplate`, and
-`OpenShellProvider` resources in one namespace and applies them to one
-workspace of an OpenShell gateway through the gateway's API. The gateway can
-run in this cluster, another cluster, or outside Kubernetes.
+`OpenShellProvider` resources in every namespace labeled
+`openshell.ai/workspace=<workspace>`, and applies each namespace's resources
+to that workspace of an OpenShell gateway through the gateway's API. It
+creates the workspace if it doesn't exist. The gateway can run in this
+cluster, another cluster, or outside Kubernetes.
 
 The chart installs:
 
 - The three OpenShell CRDs, generated from the controller binary. They're kept
   when you uninstall the release.
 - A ServiceAccount; a ClusterRole and ClusterRoleBinding for the OpenShell
-  resources; a Role and RoleBinding for Secrets in the watched namespace; and a
-  Role for the leader Lease in the release namespace. The OpenShell resources
-  are granted cluster-wide so that deleting the watched namespace can't remove
-  the controller's access before its finalizers finish. The controller still
-  watches only its own namespace.
+  resources and for listing namespaces; and a Role for the leader Lease in the
+  release namespace. The OpenShell resources are granted cluster-wide so that
+  deleting a namespace can't remove the controller's access before its
+  finalizers finish.
+- A ClusterRole that reads Secrets, with no ClusterRoleBinding. A RoleBinding
+  grants it in one namespace: the chart creates one in each namespace in
+  `secretsNamespaces`, or you create them yourself.
+- A ValidatingAdmissionPolicy that rejects OpenShell resources in a namespace
+  without the label, so they fail when you apply them.
 - The `openshell-sandbox-platform` and `openshell-sandbox-developer`
   ClusterRoles for people. Bind them per namespace with a RoleBinding.
 - A Deployment with one replica that reconciles while it holds a leader
@@ -30,25 +36,23 @@ The chart installs:
 
 1. Issue a client certificate for the controller from the gateway's client CA,
    and don't use it for anything else. If people or other tools share it, they
-   can change the workspace too. With the gateway chart, set
+   can change the controller's workspaces too. With the gateway chart, set
    `certManager.enabled=true` and request the certificate from its
-   `<release>-ca-issuer` Issuer. List the certificate's identity as the
-   workspace manager in the gateway's
-   `[openshell.gateway.workspace_managers]` table. For example, for a
+   `<release>-ca-issuer` Issuer.
+
+2. List the certificate's identity in the gateway's `workspace_provisioners`,
+   so the controller becomes the manager of each workspace it creates. For a
    certificate with the common name `openshell-k8s-controller`:
 
    ```toml
-   [openshell.gateway.workspace_managers]
-   agents = ["mtls:openshell-k8s-controller"]
+   [openshell.gateway]
+   workspace_provisioners = ["mtls:openshell-k8s-controller"]
    ```
 
-2. Create the gateway workspace.
-
-3. Install the release in its own namespace, not in the namespace it watches.
-   If it ran in the watched namespace, deleting that namespace would delete the
-   controller before it could clean up the gateway sandboxes. Store the gateway
-   CA and the controller's certificate and key in a Secret in the release
-   namespace:
+3. Install the release in its own namespace, not in a namespace it applies.
+   If it ran there, deleting that namespace would delete the controller
+   before it could clean up the gateway sandboxes. Store the gateway CA and
+   the controller's certificate and key in a Secret in the release namespace:
 
    ```shell
    kubectl create namespace openshell-controller
@@ -61,15 +65,51 @@ The chart installs:
 ```shell
 helm install openshell-controller deploy/helm/openshell-k8s-controller \
   --namespace openshell-controller \
-  --set watchNamespace=agents \
   --set gateway.url=https://openshell.openshell.svc:8080 \
-  --set gateway.workspace=agents \
-  --set gateway.tls.secretName=openshell-controller-tls
+  --set gateway.tls.secretName=openshell-controller-tls \
+  --set "secretsNamespaces={agents}"
 ```
 
-To bind another namespace, install another release with
-`crds.install=false` and `userRoles.create=false`, because only one release
-can own those cluster-scoped objects.
+## Add a namespace
+
+Label the namespace with its gateway workspace, and let the controller read
+its Secrets:
+
+```shell
+kubectl label namespace agents openshell.ai/workspace=agents
+kubectl create rolebinding openshell-controller-openshell-k8s-controller -n agents \
+  --clusterrole=openshell-controller-openshell-k8s-controller-openshell-controller-secrets \
+  --serviceaccount=openshell-controller:openshell-controller-openshell-k8s-controller
+```
+
+Instead of the `kubectl create rolebinding` command, you can add the namespace
+to `secretsNamespaces` and upgrade the release. When namespaces come and go,
+create the RoleBinding with the tooling that creates the namespace, such as an
+Argo CD application or a Kyverno generate rule, so a recreated namespace gets
+it back.
+
+Each namespace maps to its own workspace. If a second namespace has the same
+label value, its resources report `WorkspaceConflict` until you change it.
+Removing the label stops the controller from applying new resources there;
+sandboxes it already created can still be deleted.
+
+When several gateways share a cluster, install one release per gateway, each
+with a `namespaceSelector`, such as `openshell.ai/gateway=prod`, and with
+`crds.install`, `userRoles.create`, and `admissionPolicy.enabled` set to
+`false` in every release but one.
+
+## Check health
+
+The pod is ready unless the controller lacks permissions or can't reach the
+gateway. To see why it isn't, read `/readyz`:
+
+```shell
+kubectl -n openshell-controller port-forward deploy/openshell-controller-openshell-k8s-controller 8081 &
+curl -s localhost:8081/readyz
+```
+
+A provider in a namespace without a Secrets RoleBinding reports
+`SecretsForbidden`.
 
 ## Rotate credentials
 
@@ -84,11 +124,14 @@ again.
 | Key | Default | Description |
 |-----|---------|-------------|
 | `gateway.url` | `""` | Required. The gateway URL that the controller calls. |
-| `gateway.workspace` | `""` | Required. The gateway workspace that the watched namespace maps to. |
 | `gateway.tls.secretName` | `""` | Secret with `ca.crt`, `tls.crt`, and `tls.key`. |
 | `gateway.token.secretName` | `""` | Secret with an OIDC bearer token, instead of or with a certificate. |
 | `gateway.token.key` | `token` | Key of the token in the Secret. |
-| `watchNamespace` | release namespace | Namespace whose OpenShell resources the release reconciles. |
+| `secretsNamespaces` | `[]` | Namespaces where the chart lets the controller read Secrets. |
+| `namespaceSelector` | `""` | Extra label selector for the namespaces this release applies. |
+| `namespaceResyncSeconds` | `15` | Seconds between checks for namespaces that opt in or out. |
+| `admissionPolicy.enabled` | `true` | Reject OpenShell resources in unlabeled namespaces. Set `false` in every release but one. |
+| `healthPort` | `8081` | Port of the `/readyz` endpoint. |
 | `replicaCount` | `1` | Replicas. More than one requires `leaderElection.enabled`. |
 | `leaderElection.enabled` | `true` | Run the controllers only in the replica that holds the Lease. |
 | `leaderElection.leaseDurationSeconds` | `15` | How long the Lease stays valid without a renewal. |

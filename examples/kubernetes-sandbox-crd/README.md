@@ -54,8 +54,12 @@ MTLS=~/.config/openshell/gateways/openshell/mtls
 
 kind create cluster --name openshell-crd-demo --kubeconfig "$KUBECONFIG"
 kubectl create namespace agents
+kubectl label namespace agents openshell.ai/workspace=agents
 openshell workspace create --name agents
 ```
+
+The label opts the namespace in and names its gateway workspace. Kubernetes
+rejects OpenShell resources in a namespace without it.
 
 No controller image is published yet, so build one and load it into the
 cluster. The script compiles the controller in a Rust container, so it needs
@@ -83,22 +87,19 @@ kubectl create secret generic gateway-tls -n openshell-controller \
   --from-file=tls.key="$MTLS/tls.key"
 ```
 
-Install the chart. One release binds one namespace, `watchNamespace`, to one
-gateway workspace. The demo gives both the same name, `agents`, but the
-controller never derives one from the other: the administrator who installs
-the release sets the binding with `gateway.workspace`, so creating a namespace
-can't select a gateway workspace.
+Install the chart. One release applies every labeled namespace to the
+workspace its label names. `secretsNamespaces` lets the controller read
+provider Secrets in `agents`:
 
 ```shell
 helm install openshell-controller deploy/helm/openshell-k8s-controller \
   --namespace openshell-controller --wait \
-  --set watchNamespace=agents \
   --set image.repository=openshell/k8s-controller \
   --set image.tag=demo \
   --set image.pullPolicy=Never \
   --set gateway.url=https://host.docker.internal:17670 \
-  --set gateway.workspace=agents \
-  --set gateway.tls.secretName=gateway-tls
+  --set gateway.tls.secretName=gateway-tls \
+  --set "secretsNamespaces={agents}"
 kubectl get crd | grep openshell.ai
 kubectl logs -n openshell-controller deployment/openshell-controller-openshell-k8s-controller
 ```
@@ -421,9 +422,9 @@ kubectl -n agent-sandbox-system rollout status deployment
 
 ### Step 3: install the gateway
 
-The controller needs a gateway with workspace managers. Install the gateway
-chart with cert-manager, listing the controller's identity,
-`CN=openshell-k8s-controller`, as the manager of workspace `agents`. You issue
+Install the gateway chart with cert-manager, and list the controller's
+identity, `CN=openshell-k8s-controller`, as a workspace provisioner. The
+controller then becomes the manager of each workspace it creates. You issue
 that certificate in Step 5:
 
 ```shell
@@ -432,8 +433,7 @@ certManager:
   enabled: true
 gatewayConfig:
   openshell.gateway:
-    workspace_managers:
-      agents: ["mtls:openshell-k8s-controller"]
+    workspace_provisioners: ["mtls:openshell-k8s-controller"]
 EOF
 ```
 
@@ -482,7 +482,6 @@ done
 OPENSHELL_LOCAL_TLS_DIR=/nonexistent \
   openshell gateway add https://127.0.0.1:18080 --local --name kind
 openshell -g kind status
-openshell -g kind workspace create --name agents
 ```
 
 With `--local`, the CLI also imports the client certificate of any gateway
@@ -528,6 +527,7 @@ could clean up the gateway sandboxes. Copy the certificate there:
 
 ```shell
 kubectl create namespace agents
+kubectl label namespace agents openshell.ai/workspace=agents
 kubectl create namespace openshell-controller
 CTRL=$(mktemp -d)
 for f in ca.crt tls.crt tls.key; do
@@ -544,16 +544,19 @@ helm install openshell-controller deploy/helm/openshell-k8s-controller \
   --namespace openshell-controller --wait \
   --set image.repository=openshell/k8s-controller --set image.tag=demo \
   --set image.pullPolicy=Never \
-  --set watchNamespace=agents \
   --set gateway.url=https://openshell.openshell.svc:8080 \
-  --set gateway.workspace=agents \
-  --set gateway.tls.secretName=gateway-tls
+  --set gateway.tls.secretName=gateway-tls \
+  --set "secretsNamespaces={agents}"
 kubectl -n openshell-controller logs deployment/openshell-controller-openshell-k8s-controller
+openshell -g kind workspace get agents
 ```
 
 The controller reaches the gateway through its in-cluster Service,
 `openshell.openshell.svc`, which the gateway's server certificate includes. The
-log shows that the controller took its leader Lease.
+log shows that the controller took its leader Lease and created workspace
+`agents`, and `workspace get` shows
+`Managers: mtls:openshell-k8s-controller`. If the workspace isn't there yet,
+wait a few seconds and run it again.
 
 Check that the CLI can't change the workspace:
 

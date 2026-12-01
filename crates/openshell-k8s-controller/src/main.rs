@@ -4,20 +4,26 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, PoisonError},
+    sync::{
+        Arc, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use async_trait::async_trait;
 use clap::Parser;
 use futures::StreamExt;
-use k8s_openapi::api::{coordination::v1::Lease, core::v1::Secret};
+use k8s_openapi::api::{
+    coordination::v1::Lease,
+    core::v1::{Namespace, Secret},
+};
 use kube::{
     Api, Client, ResourceExt,
-    api::{Patch, PatchParams},
+    api::{ListParams, Patch, PatchParams},
 };
 use kube_runtime::{
-    Controller,
+    Controller, WatchStreamExt,
     controller::{self, Action},
     reflector::ObjectRef,
     watcher,
@@ -28,6 +34,7 @@ use openshell_k8s_controller::{
     SETTLED_OBSERVATION_SECONDS, SandboxInputs, SandboxSpec, SandboxStatus, ServiceAuthorization,
     Update, advance, crd_manifest, in_transition,
     leader::{Election, LeaseLost},
+    namespaces::{Enabled, Labeled, Namespaces, Problem, WORKSPACE_LABEL, assign},
     next_observation, pending_updates,
     provider::{
         self, Desired, OpenShellProvider, ProviderGateway, RefreshStrategy, SecretData,
@@ -59,16 +66,23 @@ use tokio::sync::Mutex;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
-#[command(about = "Experimental single-replica Sandbox CRD controller")]
+#[command(about = "Applies OpenShell resources in labeled namespaces to gateway workspaces")]
 struct Args {
     #[arg(long)]
     print_crd: bool,
     #[arg(long, required_unless_present = "print_crd")]
-    namespace: Option<String>,
-    #[arg(long, required_unless_present = "print_crd")]
-    workspace: Option<String>,
-    #[arg(long, required_unless_present = "print_crd")]
     gateway: Option<String>,
+    /// Seconds between checks for namespaces that opt in or out with the
+    /// `openshell.ai/workspace` label.
+    #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..))]
+    namespace_resync_seconds: u64,
+    /// Extra label selector for the namespaces this controller applies, such
+    /// as `openshell.ai/gateway=prod`, when several gateways share a cluster.
+    #[arg(long)]
+    namespace_selector: Option<String>,
+    /// Port for the `/readyz` health endpoint; 0 disables it.
+    #[arg(long, default_value_t = 8081)]
+    health_port: u16,
     #[arg(long)]
     token_file: Option<PathBuf>,
     #[arg(long)]
@@ -97,8 +111,8 @@ struct Args {
     /// can run with one active. Without it, run only one replica.
     #[arg(long)]
     leader_election_lease: Option<String>,
-    /// Namespace of the Lease (default: --namespace).
-    #[arg(long, requires = "leader_election_lease")]
+    /// Namespace of the Lease (default: the pod's namespace).
+    #[arg(long, env = "POD_NAMESPACE", requires = "leader_election_lease")]
     leader_election_namespace: Option<String>,
     /// This replica's identity in the Lease (default: the pod name).
     #[arg(long, env = "POD_NAME", requires = "leader_election_lease")]
@@ -866,15 +880,51 @@ impl ProviderGateway for RpcGateway {
     }
 }
 
-/// Reads Secrets in the controller's namespace.
+/// Gives a reader for a namespace's Secrets.
+trait SecretSource: Send + Sync {
+    fn reader(&self, namespace: &str) -> Box<dyn SecretReader>;
+}
+
+/// Reads Secrets from Kubernetes, and records a namespace where the
+/// controller's RBAC refuses them.
+struct KubeSecretSource {
+    client: Client,
+    namespaces: Arc<Namespaces>,
+}
+
+impl SecretSource for KubeSecretSource {
+    fn reader(&self, namespace: &str) -> Box<dyn SecretReader> {
+        Box::new(KubeSecrets {
+            api: Api::namespaced(self.client.clone(), namespace),
+            namespace: namespace.to_owned(),
+            namespaces: Arc::clone(&self.namespaces),
+        })
+    }
+}
+
+/// Reads Secrets in one namespace.
 struct KubeSecrets {
     api: Api<Secret>,
+    namespace: String,
+    namespaces: Arc<Namespaces>,
 }
 
 #[async_trait]
 impl SecretReader for KubeSecrets {
     async fn read(&self, name: &str) -> Result<Option<SecretData>, SecretsError> {
-        let secret = self.api.get_opt(name).await.map_err(|_| SecretsError)?;
+        let secret = match self.api.get_opt(name).await {
+            Ok(secret) => {
+                self.namespaces
+                    .set_secrets_forbidden(&self.namespace, false);
+                secret
+            }
+            Err(kube::Error::Api(status)) if status.code == 403 => {
+                self.namespaces
+                    .set_secrets_forbidden(&self.namespace, true);
+                return Err(SecretsError);
+            }
+            Err(_) => return Err(SecretsError),
+        };
         Ok(secret.map(|secret| SecretData {
             resource_version: secret.resource_version().unwrap_or_default(),
             data: secret
@@ -900,16 +950,14 @@ enum Error {
 }
 
 struct Context {
-    api: Api<OpenShellSandbox>,
-    templates: Api<OpenShellSandboxTemplate>,
-    providers: Api<OpenShellProvider>,
-    secrets: Arc<dyn SecretReader>,
+    client: Client,
+    /// Opted-in namespaces and their workspaces.
+    namespaces: Arc<Namespaces>,
+    secrets: Arc<dyn SecretSource>,
     gateway: Arc<dyn Gateway>,
     template_gateway: Arc<dyn TemplateGateway>,
     provider_gateway: Arc<dyn ProviderGateway>,
     gateway_url: String,
-    workspace: String,
-    namespace: String,
     report_gateway_phase: bool,
     /// Seconds between observations of a settled sandbox.
     settled_observation: i64,
@@ -917,12 +965,49 @@ struct Context {
     watches: Option<Arc<StatusWatches>>,
 }
 
+/// Delay before checking again a resource whose namespace can't be applied.
+const NAMESPACE_WAIT: Duration = Duration::from_secs(30);
+
 impl Context {
-    fn watch_status(&self, name: &str, status: &SandboxStatus) {
+    fn api<K>(&self, namespace: &str) -> Api<K>
+    where
+        K: kube::Resource<Scope = kube::core::NamespaceResourceScope>,
+        K::DynamicType: Default,
+    {
+        Api::namespaced(self.client.clone(), namespace)
+    }
+
+    /// The workspace for a template or provider in `namespace`, or the reason
+    /// the controller can't apply it. Deleting proceeds despite a conflict or
+    /// an unavailable workspace, because the gateway removes only objects
+    /// that this resource created.
+    fn workspace_for(&self, namespace: &str, deleting: bool) -> Result<String, &'static str> {
+        match self.namespaces.get(namespace) {
+            None => Err("NamespaceNotEnabled"),
+            Some(Enabled {
+                problem: Some(Problem::InvalidWorkspace),
+                ..
+            }) => Err(Problem::InvalidWorkspace.reason()),
+            Some(Enabled {
+                workspace,
+                problem: None,
+            }) => Ok(workspace),
+            Some(Enabled {
+                workspace,
+                problem: Some(_),
+            }) if deleting => Ok(workspace),
+            Some(Enabled {
+                problem: Some(problem),
+                ..
+            }) => Err(problem.reason()),
+        }
+    }
+
+    fn watch_status(&self, name: &str, namespace: &str, status: &SandboxStatus) {
         if let Some(watches) = &self.watches {
             watches.watch(
                 name,
-                &self.namespace,
+                namespace,
                 &status.journal.binding,
                 status.gateway_phase.clone(),
             );
@@ -957,9 +1042,10 @@ impl StatusWatches {
         binding: &Binding,
         recorded: Option<String>,
     ) {
+        let key = format!("{namespace}/{name}");
         {
             let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-            if open.len() >= MAX_STATUS_WATCHES || !open.insert(name.to_owned()) {
+            if open.len() >= MAX_STATUS_WATCHES || !open.insert(key.clone()) {
                 return;
             }
         }
@@ -982,7 +1068,7 @@ impl StatusWatches {
                 .open
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .remove(&reference.name);
+                .remove(&key);
             if changed {
                 let _ = watches.trigger.unbounded_send(reference);
             }
@@ -1051,16 +1137,32 @@ impl Persistence for KubePersistence {
 
 async fn reconcile(object: Arc<OpenShellSandbox>, context: Arc<Context>) -> Result<Action, Error> {
     let name = object.name_any();
+    let namespace = object.namespace().unwrap_or_default();
+    let api: Api<OpenShellSandbox> = context.api(&namespace);
     let deleting = object.metadata.deletion_timestamp.is_some();
     let has_finalizer = object.finalizers().iter().any(|f| f == FINALIZER);
+    // A sandbox already submitted keeps its recorded workspace for cleanup,
+    // even after its namespace opts out.
+    let recorded = object
+        .status
+        .as_ref()
+        .map(|status| status.journal.binding.workspace.clone());
+    let (workspace, problem) = match context.namespaces.get(&namespace) {
+        Some(Enabled { workspace, problem }) if problem != Some(Problem::InvalidWorkspace) => {
+            (workspace, problem.map(Problem::reason))
+        }
+        _ => match recorded {
+            Some(recorded) if deleting && has_finalizer => (recorded, None),
+            _ => return Ok(Action::requeue(NAMESPACE_WAIT)),
+        },
+    };
     if !has_finalizer {
         if deleting {
             return Ok(Action::await_change());
         }
         let mut finalizers = object.finalizers().to_vec();
         finalizers.push(FINALIZER.into());
-        context
-            .api
+        api
             .patch(
                 &name,
                 &PatchParams::default(),
@@ -1081,11 +1183,11 @@ async fn reconcile(object: Arc<OpenShellSandbox>, context: Arc<Context>) -> Resu
     let generation = object.metadata.generation.ok_or(Error::Identity)?;
     // Resolve the template once, before the first submission. The journal then
     // pins the revision, so a later template change never alters this sandbox.
-    let refusal = object.spec.refusal(&context.namespace);
+    let refusal = object.spec.refusal(&namespace);
     let template = match (object.status.as_ref(), &object.spec.template_ref) {
         (Some(status), _) => status.journal.binding.workload_template.clone(),
         (None, Some(reference)) if refusal.is_none() => {
-            match resolve_template(&context.templates, &reference.name).await? {
+            match resolve_template(&context.api(&namespace), &reference.name).await? {
                 Some(template) => template,
                 None => return Ok(Action::requeue(TEMPLATE_WAIT)),
             }
@@ -1096,9 +1198,9 @@ async fn reconcile(object: Arc<OpenShellSandbox>, context: Arc<Context>) -> Resu
     let binding = Binding::new(
         &uid,
         &name,
-        &context.namespace,
+        &namespace,
         &context.gateway_url,
-        &context.workspace,
+        &workspace,
         &template,
         now,
     )
@@ -1109,7 +1211,7 @@ async fn reconcile(object: Arc<OpenShellSandbox>, context: Arc<Context>) -> Resu
         .clone()
         .unwrap_or_else(|| SandboxStatus::new(binding.clone(), generation));
     let store = KubePersistence {
-        api: context.api.clone(),
+        api: api.clone(),
         object: Mutex::new((*object).clone()),
         now,
         report_gateway_phase: context.report_gateway_phase,
@@ -1143,6 +1245,19 @@ async fn reconcile(object: Arc<OpenShellSandbox>, context: Arc<Context>) -> Resu
         }
         return Ok(Action::requeue(REFUSED_WAIT));
     }
+    // Hold a sandbox that isn't submitted yet while its namespace's workspace
+    // is in conflict or unavailable.
+    if let Some(reason) = problem
+        && !deleting
+        && status.sandbox_id.is_none()
+    {
+        if status.reason != reason {
+            status.phase = "Blocked".into();
+            status.reason = reason.into();
+            store.save(&status).await?;
+        }
+        return Ok(Action::requeue(NAMESPACE_WAIT));
+    }
     // Kubernetes can advance generation when deletion metadata changes. The
     // startup fields are checked against the journal above; generation alone
     // must never prevent cleanup of an already accepted sandbox.
@@ -1163,9 +1278,7 @@ async fn reconcile(object: Arc<OpenShellSandbox>, context: Arc<Context>) -> Resu
             .iter()
             .filter(|f| f.as_str() != FINALIZER)
             .collect();
-        context
-            .api
-            .patch(
+        api.patch(
                 &name,
                 &PatchParams::default(),
                 &Patch::Merge(json!({
@@ -1187,7 +1300,7 @@ async fn reconcile(object: Arc<OpenShellSandbox>, context: Arc<Context>) -> Resu
         // Follow the gateway while the sandbox changes state, so status
         // catches up as soon as the change completes.
         if updated || in_transition(&status) {
-            context.watch_status(&name, &status);
+            context.watch_status(&name, &namespace, &status);
         }
         if updated {
             return Ok(Action::requeue(Duration::from_secs(
@@ -1313,13 +1426,16 @@ async fn reconcile_template(
 ) -> Result<Action, Error> {
     let has_finalizer = object.finalizers().iter().any(|f| f == FINALIZER);
     let deleting = object.metadata.deletion_timestamp.is_some();
-    if !has_finalizer {
-        if deleting {
-            return Ok(Action::await_change());
-        }
+    let namespace = object.namespace().unwrap_or_default();
+    let templates: Api<OpenShellSandboxTemplate> = context.api(&namespace);
+    if !has_finalizer && deleting {
+        return Ok(Action::await_change());
+    }
+    let workspace = context.workspace_for(&namespace, deleting);
+    if !has_finalizer && workspace.is_ok() {
         let mut finalizers = object.finalizers().to_vec();
         finalizers.push(FINALIZER.into());
-        set_finalizers(&context.templates, object.as_ref(), finalizers).await?;
+        set_finalizers(&templates, object.as_ref(), finalizers).await?;
         return Ok(Action::requeue(Duration::from_secs(1)));
     }
     let now = unix_now()?;
@@ -1327,12 +1443,12 @@ async fn reconcile_template(
     let uid = object.uid().ok_or(Error::Identity)?;
     let generation = object.metadata.generation.ok_or(Error::Identity)?;
     let mut status = object.status.clone().unwrap_or_default();
-    let delay = if deleting {
-        match context
-            .template_gateway
-            .remove_all(&context.workspace, &uid)
-            .await
-        {
+    let delay = if let Err(reason) = &workspace {
+        status.report(generation, "Blocked", reason, now);
+        NAMESPACE_WAIT
+    } else if deleting {
+        let workspace = workspace.as_deref().unwrap_or_default();
+        match context.template_gateway.remove_all(workspace, &uid).await {
             Ok(()) => {
                 let finalizers = object
                     .finalizers()
@@ -1340,7 +1456,7 @@ async fn reconcile_template(
                     .filter(|f| f.as_str() != FINALIZER)
                     .cloned()
                     .collect();
-                set_finalizers(&context.templates, object.as_ref(), finalizers).await?;
+                set_finalizers(&templates, object.as_ref(), finalizers).await?;
                 return Ok(Action::await_change());
             }
             Err(GatewayError::Rejected) => {
@@ -1358,7 +1474,7 @@ async fn reconcile_template(
         let result = context
             .template_gateway
             .publish(&Revision {
-                workspace: context.workspace.clone(),
+                workspace: workspace.clone().unwrap_or_default(),
                 name: revision.clone(),
                 family: name.clone(),
                 generation,
@@ -1377,8 +1493,7 @@ async fn reconcile_template(
         Duration::from_hours(1)
     };
     if object.status.as_ref() != Some(&status) {
-        context
-            .templates
+        templates
             .patch_status(
                 &name,
                 &PatchParams::default(),
@@ -1399,13 +1514,16 @@ async fn reconcile_provider(
 ) -> Result<Action, Error> {
     let has_finalizer = object.finalizers().iter().any(|f| f == FINALIZER);
     let deleting = object.metadata.deletion_timestamp.is_some();
-    if !has_finalizer {
-        if deleting {
-            return Ok(Action::await_change());
-        }
+    let namespace = object.namespace().unwrap_or_default();
+    let providers: Api<OpenShellProvider> = context.api(&namespace);
+    if !has_finalizer && deleting {
+        return Ok(Action::await_change());
+    }
+    let workspace = context.workspace_for(&namespace, deleting);
+    if !has_finalizer && workspace.is_ok() {
         let mut finalizers = object.finalizers().to_vec();
         finalizers.push(FINALIZER.into());
-        set_finalizers(&context.providers, object.as_ref(), finalizers).await?;
+        set_finalizers(&providers, object.as_ref(), finalizers).await?;
         return Ok(Action::requeue(Duration::from_secs(1)));
     }
     let now = unix_now()?;
@@ -1413,21 +1531,41 @@ async fn reconcile_provider(
     let uid = object.uid().ok_or(Error::Identity)?;
     let generation = object.metadata.generation.ok_or(Error::Identity)?;
     let mut status = object.status.clone().unwrap_or_default();
-    let step = provider::sync(
-        &object.spec,
-        &mut status,
-        generation,
-        &provider::Source {
-            workspace: &context.workspace,
-            name: &name,
-            uid: &uid,
-        },
-        deleting,
-        context.secrets.as_ref(),
-        context.provider_gateway.as_ref(),
-        now,
-    )
-    .await?;
+    let step = match &workspace {
+        Err(reason) => {
+            status.report(generation, "Blocked", reason, now);
+            Step::Requeue(NAMESPACE_WAIT.as_secs())
+        }
+        Ok(workspace) => {
+            let secrets = context.secrets.reader(&namespace);
+            let synced = provider::sync(
+                &object.spec,
+                &mut status,
+                generation,
+                &provider::Source {
+                    workspace,
+                    name: &name,
+                    uid: &uid,
+                },
+                deleting,
+                secrets.as_ref(),
+                context.provider_gateway.as_ref(),
+                now,
+            )
+            .await;
+            // Report why the provider can't be applied instead of only
+            // logging it, so `kubectl get` shows it.
+            synced.unwrap_or_else(|SecretsError| {
+                let reason = if context.namespaces.secrets_forbidden(&namespace) {
+                    "SecretsForbidden"
+                } else {
+                    "SecretsUnavailable"
+                };
+                status.report(generation, "Blocked", reason, now);
+                Step::Requeue(NAMESPACE_WAIT.as_secs())
+            })
+        }
+    };
     if step == Step::Finalize {
         let finalizers = object
             .finalizers()
@@ -1435,12 +1573,11 @@ async fn reconcile_provider(
             .filter(|f| f.as_str() != FINALIZER)
             .cloned()
             .collect();
-        set_finalizers(&context.providers, object.as_ref(), finalizers).await?;
+        set_finalizers(&providers, object.as_ref(), finalizers).await?;
         return Ok(Action::await_change());
     }
     if object.status.as_ref() != Some(&status) {
-        context
-            .providers
+        providers
             .patch_status(
                 &name,
                 &PatchParams::default(),
@@ -1473,17 +1610,28 @@ fn report<T, E>(
     futures::future::ready(())
 }
 
-fn watch_failure(error: &watcher::Error) -> String {
-    let code = match error {
+fn watch_code(error: &watcher::Error) -> Option<u16> {
+    match error {
         watcher::Error::InitialListFailed(error)
         | watcher::Error::WatchStartFailed(error)
-        | watcher::Error::WatchFailed(error) => match error {
-            kube::Error::Api(status) => Some(status.code),
-            _ => None,
-        },
+        | watcher::Error::WatchFailed(error) => api_code(error),
         watcher::Error::WatchError(status) => Some(status.code),
         watcher::Error::NoResourceVersion => None,
-    };
+    }
+}
+
+const fn api_code(error: &kube::Error) -> Option<u16> {
+    match error {
+        kube::Error::Api(status) => Some(status.code),
+        _ => None,
+    }
+}
+
+fn watch_failure(error: &watcher::Error) -> String {
+    describe_code(watch_code(error))
+}
+
+fn describe_code(code: Option<u16>) -> String {
     match code {
         Some(403) => "HTTP 403: check the controller's RBAC".to_string(),
         Some(code) => format!("HTTP {code}"),
@@ -1499,6 +1647,220 @@ fn unix_now() -> Result<i64, Error> {
         .ok_or(Error::Identity)
 }
 
+type ProviderTrigger = futures::channel::mpsc::UnboundedSender<ObjectRef<OpenShellProvider>>;
+
+/// Finds the namespaces that opt in, makes sure each one's workspace exists
+/// on the gateway, and keeps a Secret watch running in each.
+struct NamespaceSync {
+    client: Client,
+    gateway: Arc<RpcGateway>,
+    namespaces: Arc<Namespaces>,
+    providers: kube_runtime::reflector::Store<OpenShellProvider>,
+    trigger: ProviderTrigger,
+    secret_watches: std::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    /// Label selector for opted-in namespaces.
+    selector: String,
+}
+
+impl NamespaceSync {
+    async fn run(self: Arc<Self>, interval: Duration) {
+        loop {
+            tokio::time::sleep(interval).await;
+            self.sync_once().await;
+        }
+    }
+
+    async fn sync_once(&self) {
+        let api: Api<Namespace> = Api::all(self.client.clone());
+        let list = match api
+            .list(&ListParams::default().labels(&self.selector))
+            .await
+        {
+            Ok(list) => list,
+            Err(error) => {
+                eprintln!("listing namespaces failed: {}", describe_code(api_code(&error)));
+                self.namespaces.list_failed();
+                return;
+            }
+        };
+        let labeled: Vec<Labeled> = list
+            .items
+            .iter()
+            .filter_map(|namespace| {
+                Some(Labeled {
+                    namespace: namespace.name_any(),
+                    workspace: namespace.labels().get(WORKSPACE_LABEL)?.clone(),
+                    created: namespace
+                        .metadata
+                        .creation_timestamp
+                        .as_ref()
+                        .and_then(|time| serde_json::to_value(time).ok())
+                        .and_then(|time| time.as_str().map(str::to_owned))
+                        .unwrap_or_default(),
+                })
+            })
+            .collect();
+        let mut assigned = assign(&labeled);
+        for (namespace, enabled) in &mut assigned {
+            if enabled.problem.is_none() && !self.ensure_workspace(&enabled.workspace).await {
+                eprintln!(
+                    "namespace {namespace}: can't find or create workspace {} on the gateway",
+                    enabled.workspace
+                );
+                enabled.problem = Some(Problem::WorkspaceUnavailable);
+            }
+        }
+        let enabled: HashSet<String> = assigned.keys().cloned().collect();
+        self.namespaces.replace(assigned);
+        let mut watches = self
+            .secret_watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        watches.retain(|namespace, watch| {
+            let keep = enabled.contains(namespace);
+            if !keep {
+                watch.abort();
+            }
+            keep
+        });
+        for namespace in enabled {
+            watches.entry(namespace.clone()).or_insert_with(|| {
+                tokio::spawn(watch_secrets(
+                    Api::namespaced(self.client.clone(), &namespace),
+                    namespace,
+                    Arc::clone(&self.namespaces),
+                    self.providers.clone(),
+                    self.trigger.clone(),
+                ))
+            });
+        }
+    }
+
+    /// Whether the workspace exists, creating it if it doesn't. When the
+    /// gateway lists the controller in `workspace_provisioners`, the
+    /// controller becomes the new workspace's manager.
+    async fn ensure_workspace(&self, name: &str) -> bool {
+        let found = tokio::time::timeout(
+            CALL_TIMEOUT,
+            self.gateway.grpc().get_workspace(proto::GetWorkspaceRequest {
+                name: name.to_owned(),
+            }),
+        )
+        .await;
+        match found {
+            Ok(Ok(_)) => return true,
+            Ok(Err(status)) if status.code() == tonic::Code::NotFound => {}
+            _ => return false,
+        }
+        let created = tokio::time::timeout(
+            CALL_TIMEOUT,
+            self.gateway
+                .grpc()
+                .create_workspace(proto::CreateWorkspaceRequest {
+                    name: name.to_owned(),
+                    ..Default::default()
+                }),
+        )
+        .await;
+        match created {
+            Ok(Ok(_)) => {
+                eprintln!("created workspace {name}");
+                true
+            }
+            Ok(Err(status)) => status.code() == tonic::Code::AlreadyExists,
+            Err(_) => false,
+        }
+    }
+}
+
+/// Reconciles providers when a Secret they reference changes, and records
+/// whether the controller may read the namespace's Secrets. Watches metadata
+/// only, so Secret values stay out of memory until a provider reads them.
+async fn watch_secrets(
+    api: Api<kube::core::PartialObjectMeta<Secret>>,
+    namespace: String,
+    namespaces: Arc<Namespaces>,
+    providers: kube_runtime::reflector::Store<OpenShellProvider>,
+    trigger: ProviderTrigger,
+) {
+    let nudge = |secret: Option<&str>| {
+        for provider in providers.state() {
+            if provider.namespace().as_deref() == Some(namespace.as_str())
+                && secret.is_none_or(|name| provider::references_secret(&provider.spec, name))
+            {
+                let _ = trigger.unbounded_send(ObjectRef::from_obj(provider.as_ref()));
+            }
+        }
+    };
+    let mut events = watcher(api, watcher::Config::default())
+        .default_backoff()
+        .boxed();
+    while let Some(event) = events.next().await {
+        let secret = match event {
+            Ok(
+                watcher::Event::Apply(secret)
+                | watcher::Event::Delete(secret)
+                | watcher::Event::InitApply(secret),
+            ) => Some(secret),
+            Ok(watcher::Event::Init | watcher::Event::InitDone) => None,
+            Err(error) => {
+                let forbidden = watch_code(&error) == Some(403);
+                eprintln!(
+                    "watching Secrets in namespace {namespace} failed: {}",
+                    watch_failure(&error)
+                );
+                // Let the namespace's providers report the change.
+                if namespaces.set_secrets_forbidden(&namespace, forbidden) {
+                    nudge(None);
+                }
+                continue;
+            }
+        };
+        if namespaces.set_secrets_forbidden(&namespace, false) {
+            nudge(None);
+        }
+        if let Some(secret) = secret {
+            nudge(Some(&secret.name_any()));
+        }
+    }
+}
+
+/// Serves `/readyz`. A replica is ready while it waits for the Lease, and
+/// the leader is ready unless it lacks permissions or can't reach the
+/// gateway. Problems in one namespace's resources show in their status.
+async fn serve_health(
+    listener: tokio::net::TcpListener,
+    namespaces: Arc<Namespaces>,
+    leading: Arc<AtomicBool>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let problems = if leading.load(Ordering::Relaxed) {
+            namespaces.health_problems()
+        } else {
+            Vec::new()
+        };
+        tokio::spawn(async move {
+            let mut request = [0_u8; 1024];
+            let _ = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut request)).await;
+            let (status, body) = if problems.is_empty() {
+                ("200 OK", "ok\n".to_owned())
+            } else {
+                ("503 Service Unavailable", problems.join("\n") + "\n")
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
@@ -1506,14 +1868,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         print!("{}", crd_manifest()?);
         return Ok(());
     }
-    let namespace = args.namespace.ok_or("--namespace is required")?;
-    let workspace = args.workspace.ok_or("--workspace is required")?;
     let gateway_url = args.gateway.ok_or("--gateway is required")?;
-    if [namespace.as_str(), workspace.as_str(), gateway_url.as_str()]
-        .iter()
-        .any(|value| value.trim().is_empty())
-    {
-        return Err("binding flags must be nonempty".into());
+    if gateway_url.trim().is_empty() {
+        return Err("--gateway must be nonempty".into());
     }
     let files = CredentialFiles {
         token: args.token_file,
@@ -1535,6 +1892,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
     let client = Client::try_default().await?;
+    let namespaces = Arc::new(Namespaces::default());
+    let leading = Arc::new(AtomicBool::new(false));
+    if args.health_port != 0 {
+        let listener = tokio::net::TcpListener::bind(("0.0.0.0", args.health_port)).await?;
+        tokio::spawn(serve_health(
+            listener,
+            Arc::clone(&namespaces),
+            Arc::clone(&leading),
+        ));
+    }
     let election = match args.leader_election_lease {
         Some(name) => {
             let identity = args
@@ -1543,12 +1910,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .filter(|identity| !identity.trim().is_empty())
                 .ok_or("--leader-election-identity is required")?;
             let lease_duration = Duration::from_secs(args.lease_duration_seconds);
-            let leases: Api<Lease> = Api::namespaced(
-                client.clone(),
-                args.leader_election_namespace
-                    .as_deref()
-                    .unwrap_or(&namespace),
-            );
+            let lease_namespace = args
+                .leader_election_namespace
+                .filter(|namespace| !namespace.trim().is_empty())
+                .ok_or("--leader-election-namespace is required")?;
+            let leases: Api<Lease> = Api::namespaced(client.clone(), &lease_namespace);
             let election = Election {
                 name,
                 identity,
@@ -1565,66 +1931,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         None => None,
     };
-    let api = Api::namespaced(client.clone(), &namespace);
-    let templates = Api::namespaced(client.clone(), &namespace);
-    let providers: Api<OpenShellProvider> = Api::namespaced(client.clone(), &namespace);
-    let secrets: Api<Secret> = Api::namespaced(client, &namespace);
+    // The resources are watched in every namespace; each reconcile checks
+    // that its namespace opted in. Secrets are watched only in opted-in
+    // namespaces, where a RoleBinding grants them.
     let (trigger, status_changes) = futures::channel::mpsc::unbounded();
     let watches = Arc::new(StatusWatches {
         gateway: gateway.clone(),
         open: std::sync::Mutex::default(),
         trigger,
     });
+    let provider_controller =
+        Controller::new(Api::<OpenShellProvider>::all(client.clone()), watcher::Config::default());
+    let (secret_trigger, secret_changes) = futures::channel::mpsc::unbounded();
+    let sync = Arc::new(NamespaceSync {
+        client: client.clone(),
+        gateway: gateway.clone(),
+        namespaces: Arc::clone(&namespaces),
+        providers: provider_controller.store(),
+        trigger: secret_trigger,
+        secret_watches: std::sync::Mutex::default(),
+        selector: match args.namespace_selector.as_deref().map(str::trim) {
+            Some(extra) if !extra.is_empty() => format!("{WORKSPACE_LABEL},{extra}"),
+            _ => WORKSPACE_LABEL.to_owned(),
+        },
+    });
+    sync.sync_once().await;
+    tokio::spawn(Arc::clone(&sync).run(Duration::from_secs(args.namespace_resync_seconds)));
+    leading.store(true, Ordering::Relaxed);
     let context = Arc::new(Context {
-        api: api.clone(),
-        templates: templates.clone(),
-        providers: providers.clone(),
-        secrets: Arc::new(KubeSecrets {
-            api: secrets.clone(),
+        client: client.clone(),
+        namespaces,
+        secrets: Arc::new(KubeSecretSource {
+            client: client.clone(),
+            namespaces: Arc::clone(&sync.namespaces),
         }),
         gateway: gateway.clone(),
         template_gateway: gateway.clone(),
         provider_gateway: gateway,
         gateway_url,
-        workspace,
-        namespace,
         report_gateway_phase: args.report_gateway_phase,
         settled_observation: i64::try_from(args.settled_observation_seconds)?,
         watches: Some(watches),
     });
     let config = controller::Config::default().concurrency(args.max_concurrent_reconciles);
-    let sandboxes = Controller::new(api, watcher::Config::default())
-        .reconcile_on(status_changes)
-        .with_config(config.clone())
-        .shutdown_on_signal()
-        .run(reconcile, error_policy, Arc::clone(&context))
-        .for_each(|result| report("sandboxes", result));
-    let templates = Controller::new(templates, watcher::Config::default())
-        .with_config(config.clone())
-        .shutdown_on_signal()
-        .run(reconcile_template, error_policy, Arc::clone(&context))
-        .for_each(|result| report("templates", result));
+    let sandboxes = Controller::new(
+        Api::<OpenShellSandbox>::all(client.clone()),
+        watcher::Config::default(),
+    )
+    .reconcile_on(status_changes)
+    .with_config(config.clone())
+    .shutdown_on_signal()
+    .run(reconcile, error_policy, Arc::clone(&context))
+    .for_each(|result| report("sandboxes", result));
+    let templates = Controller::new(
+        Api::<OpenShellSandboxTemplate>::all(client),
+        watcher::Config::default(),
+    )
+    .with_config(config.clone())
+    .shutdown_on_signal()
+    .run(reconcile_template, error_policy, Arc::clone(&context))
+    .for_each(|result| report("templates", result));
     // A Secret change reconciles every provider that references the Secret.
-    let provider_controller = Controller::new(providers, watcher::Config::default());
-    let declared = provider_controller.store();
     let providers = provider_controller
-        .watches(
-            secrets,
-            watcher::Config::default(),
-            move |secret: Secret| {
-                let name = secret.name_any();
-                declared
-                    .state()
-                    .into_iter()
-                    .filter(|provider| provider::references_secret(&provider.spec, &name))
-                    .map(|provider| ObjectRef::from_obj(provider.as_ref()))
-                    .collect::<Vec<_>>()
-            },
-        )
+        .reconcile_on(secret_changes)
         .with_config(config)
         .shutdown_on_signal()
         .run(reconcile_provider, error_policy, context)
-        .for_each(|result| report("providers or their Secrets", result));
+        .for_each(|result| report("providers", result));
     let controllers = async {
         futures::join!(sandboxes, templates, providers);
     };
@@ -1702,6 +2075,12 @@ mod tests {
     impl SecretReader for NoSecrets {
         async fn read(&self, _: &str) -> Result<Option<SecretData>, SecretsError> {
             Ok(None)
+        }
+    }
+
+    impl SecretSource for NoSecrets {
+        fn reader(&self, _: &str) -> Box<dyn SecretReader> {
+            Box::new(Self)
         }
     }
 
@@ -1852,16 +2231,19 @@ mod tests {
             published: Arc::clone(&published),
         });
         let context = Arc::new(Context {
-            api: Api::namespaced(client.clone(), "agents"),
-            templates: Api::namespaced(client.clone(), "agents"),
-            providers: Api::namespaced(client, "agents"),
+            client,
+            namespaces: Arc::new(Namespaces::with(std::collections::BTreeMap::from([(
+                "agents".to_owned(),
+                Enabled {
+                    workspace: "default".into(),
+                    problem: None,
+                },
+            )]))),
             secrets: Arc::new(NoSecrets),
             gateway: gateway.clone(),
             template_gateway: gateway.clone(),
             provider_gateway: gateway,
             gateway_url: "http://gateway:8080".into(),
-            workspace: "default".into(),
-            namespace: "agents".into(),
             report_gateway_phase: true,
             settled_observation: SETTLED_OBSERVATION_SECONDS,
             watches: None,
@@ -1917,6 +2299,53 @@ mod tests {
                 .as_deref(),
             Some("receipt")
         );
+    }
+
+    #[tokio::test]
+    async fn a_namespace_that_has_not_opted_in_is_left_alone() {
+        let (context, object, calls) = fixture();
+        context
+            .namespaces
+            .replace(std::collections::BTreeMap::new());
+        let current = object.lock().unwrap().clone();
+        reconcile(Arc::new(current), context).await.unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_workspace_conflict_holds_the_sandbox_before_submission() {
+        let (context, object, calls) = fixture();
+        let conflicted = |problem| {
+            std::collections::BTreeMap::from([(
+                "agents".to_owned(),
+                Enabled {
+                    workspace: "default".into(),
+                    problem,
+                },
+            )])
+        };
+        context
+            .namespaces
+            .replace(conflicted(Some(Problem::WorkspaceConflict)));
+        let first = object.lock().unwrap().clone();
+        reconcile(Arc::new(first), Arc::clone(&context))
+            .await
+            .unwrap();
+        let second = object.lock().unwrap().clone();
+        reconcile(Arc::new(second), Arc::clone(&context))
+            .await
+            .unwrap();
+        assert_eq!(*calls.lock().unwrap(), vec!["finalizers", "status"]);
+        let reason = |object: &SharedObject| {
+            object.lock().unwrap().status.as_ref().unwrap().reason.clone()
+        };
+        assert_eq!(reason(&object), "WorkspaceConflict");
+
+        // Once the conflict is resolved, the sandbox is created.
+        context.namespaces.replace(conflicted(None));
+        let third = object.lock().unwrap().clone();
+        reconcile(Arc::new(third), context).await.unwrap();
+        assert!(calls.lock().unwrap().contains(&"create"));
     }
 
     #[tokio::test]
@@ -2004,7 +2433,7 @@ mod tests {
         sync_conditions(&mut status, 1);
         object.lock().unwrap().status = Some(status.clone());
         let store = KubePersistence {
-            api: context.api.clone(),
+            api: context.api("agents"),
             object: Mutex::new(object.lock().unwrap().clone()),
             now: 2,
             report_gateway_phase: true,
@@ -2256,7 +2685,7 @@ mod tests {
         let mut status = SandboxStatus::new(binding, 1);
         status.gateway_phase = Some("Suspended".into());
         let store = KubePersistence {
-            api: context.api.clone(),
+            api: context.api("agents"),
             object: Mutex::new(object.lock().unwrap().clone()),
             now: 2,
             report_gateway_phase: false,

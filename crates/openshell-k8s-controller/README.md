@@ -8,15 +8,38 @@ It does not provision Kubernetes workloads directly. For a walkthrough, see the
 
 ```shell
 cargo run -p openshell-k8s-controller -- --print-crd
-cargo run -p openshell-k8s-controller -- \
-  --namespace agents --workspace default --gateway https://gateway.example:8080 \
+cargo run -p openshell-k8s-controller -- --gateway https://gateway.example:8080 \
   --tls-ca ca.crt --tls-cert controller.crt --tls-key controller.key
 ```
 
 `--print-crd` works without Kubernetes or gateway connections. Install its output
-as a CRD before running the controller. Kubernetes 1.29 or newer is the minimum
-baseline. Run one controller instance per namespace. To run in the cluster,
-install the [Helm chart](../../deploy/helm/openshell-k8s-controller/README.md).
+as a CRD before running the controller. Kubernetes 1.30 or newer is the minimum
+baseline. To run in the cluster, install the
+[Helm chart](../../deploy/helm/openshell-k8s-controller/README.md).
+
+## Namespaces
+
+The controller applies the resources in each namespace labeled
+`openshell.ai/workspace=<workspace>` to that gateway workspace. Every
+`--namespace-resync-seconds` (default 15), it lists the labeled namespaces,
+creates any workspace that doesn't exist, and starts or stops a metadata-only
+Secret watch in each namespace. `--namespace-selector` adds a label selector,
+for clusters where several gateways each have a controller.
+
+- Of two namespaces with the same label value, the one created first keeps
+  the workspace. Resources in the other report `WorkspaceConflict`, and an
+  invalid workspace name reports `InvalidWorkspace`. A workspace that the
+  controller can't find or create reports `WorkspaceUnavailable`.
+- A sandbox records its workspace in `status.journal`, so it can be deleted
+  after its namespace loses the label. A template or provider in a namespace
+  without the label reports `NamespaceNotEnabled`, including while it's being
+  deleted; label the namespace again to finish.
+- Changing a namespace's label value blocks its submitted sandboxes with
+  `BindingChanged`.
+- `/readyz` on `--health-port` (default 8081) reports not ready, with the
+  reasons in the body, while the leader can't list namespaces, read Secrets in
+  a labeled namespace, or find or create a workspace. A replica waiting for
+  the Lease is ready.
 
 With `--leader-election-lease <name>`, the controllers run only in the replica
 that holds that `coordination.k8s.io/v1` Lease, so several replicas can run
@@ -90,8 +113,9 @@ sandbox:
 
 `status.applied` records what the controller applied after creation.
 
-The trusted flags bind exactly one namespace to one gateway URL and workspace.
-Resources cannot override this mapping or supply credentials. Optional
+The trusted flags set the gateway URL, and namespace labels set each
+namespace's workspace. Resources cannot override this mapping or supply
+credentials. Optional
 `--token-file` reads a static bearer token; `--tls-ca` pins a CA, and
 `--tls-cert`/`--tls-key` supply an mTLS identity. Mount these from administrator-owned
 Secrets; token refresh/reload is not implemented. Changing identity or binding
@@ -221,7 +245,8 @@ spec:
 - Deleting the resource deletes the gateway provider if this resource owns
   it. The gateway refuses while sandboxes use the provider, and the resource
   reports `ProviderInUse` until they're gone.
-- The controller needs `get`, `list`, and `watch` on Secrets in its namespace.
+- The controller needs `get`, `list`, and `watch` on Secrets in each labeled
+  namespace. Without them, providers there report `SecretsForbidden`.
   Anyone who can create an `OpenShellProvider` can have the controller send any
   Secret in that namespace to the gateway, so keep unrelated Secrets elsewhere.
 
@@ -284,8 +309,10 @@ kubectl wait --for=condition=Ready openshellsandbox/support-agent -n agents
 ## Workspace managers
 
 List the controller's identity, for example `mtls:<certificate CN>` or
-`oidc:<token sub>`, as a workspace manager of the workspace bound with
-`--workspace`, in the gateway's `[openshell.gateway.workspace_managers]` table.
+`oidc:<token sub>`, in the gateway's `workspace_provisioners`, so it becomes
+the manager of each workspace it creates. For a workspace that already exists,
+list the identity for that workspace in
+`[openshell.gateway.workspace_managers]` instead.
 The gateway then rejects changes to sandboxes, workload templates, and
 providers in that workspace from every other caller, so each of them has one
 writer and a resource, while the CLI and SDK can still list sandboxes, read

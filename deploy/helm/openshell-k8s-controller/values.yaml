@@ -31,16 +31,33 @@ leaderElection:
   # within about this long after the leader stops.
   leaseDurationSeconds: 15
 
-# -- Namespace whose OpenShell resources this release reconciles. Defaults to
-# the release namespace. The chart creates the controller's Role there.
-watchNamespace: ""
+# -- Namespaces where the chart lets the controller read Secrets, with a
+# RoleBinding to the controller's Secrets ClusterRole. The controller applies
+# a namespace's resources only when the namespace has the label
+# openshell.ai/workspace=<workspace>. Leave this empty to create the
+# RoleBindings with your own tooling, for example when namespaces come and go.
+secretsNamespaces: []
+
+# -- Extra label selector for the namespaces this controller applies, such as
+# openshell.ai/gateway=prod. Set it when several gateways share a cluster.
+namespaceSelector: ""
+
+# -- Seconds between checks for namespaces that opt in or out.
+namespaceResyncSeconds: 15
+
+admissionPolicy:
+  # -- Reject OpenShell resources in namespaces without a valid
+  # openshell.ai/workspace label, with a ValidatingAdmissionPolicy. It's
+  # cluster-scoped: set false in every release but one.
+  enabled: true
+
+# -- Port of the /readyz endpoint for the readiness probe.
+healthPort: 8081
 
 gateway:
   # -- (required) Gateway URL that the controller calls, for example
   # https://openshell.openshell.svc:8080.
   url: ""
-  # -- (required) Gateway workspace that the watched namespace maps to.
-  workspace: ""
   tls:
     # -- Secret with the gateway CA and the controller's client certificate,
     # in the keys ca.crt, tls.crt, and tls.key. When you rotate it, the

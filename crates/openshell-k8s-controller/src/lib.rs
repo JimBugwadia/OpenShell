@@ -9,6 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub mod leader;
+pub mod namespaces;
 pub mod provider;
 pub mod template;
 

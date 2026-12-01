@@ -51,7 +51,7 @@ run = """
   echo "--- helm lint: workspace defaults ---"
   helm lint deploy/helm/openshell-workspace
   echo "--- helm lint: k8s controller ---"
-  controller_values="--set gateway.url=https://openshell:8080 --set gateway.workspace=default --set gateway.tls.secretName=openshell-controller-tls"
+  controller_values="--set gateway.url=https://openshell:8080 --set secretsNamespaces={agents} --set gateway.tls.secretName=openshell-controller-tls"
   helm lint deploy/helm/openshell-k8s-controller $controller_values
   helm template controller deploy/helm/openshell-k8s-controller $controller_values >/dev/null
   echo "All variants passed."

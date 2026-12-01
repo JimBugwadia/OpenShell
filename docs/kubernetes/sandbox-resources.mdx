@@ -23,7 +23,8 @@ The controller and its resources are experimental. Fields in
 - **The controller is optional.** The gateway doesn't need it. If you don't
   install it, nothing changes.
 - **Kubernetes or the gateway API manages each workspace, not both.** The
-  controller maps one namespace to one gateway workspace. In that workspace,
+  controller maps each namespace that you label `openshell.ai/workspace` to
+  the gateway workspace the label names, and creates the workspace. In it,
   you change sandboxes, templates, and providers only with Kubernetes
   resources; the gateway rejects changes from anyone else. Other workspaces
   on the same gateway keep working with the CLI and SDKs.
@@ -79,41 +80,30 @@ The issuer is named after the gateway release, `<release>-ca-issuer`. If you
 manage the gateway's client CA yourself, sign the certificate with that CA
 instead.
 
-### Make the Controller the Workspace Manager
+### Let the Controller Manage the Workspaces It Creates
 
-List the controller's certificate CN as the manager of its workspace. This
-example uses workspace `agents`:
+List the controller's certificate CN in the gateway's
+`workspace_provisioners`. The controller then becomes the manager of each
+workspace it creates, with no gateway change per workspace:
 
 ```yaml
 gatewayConfig:
   openshell.gateway:
-    workspace_managers:
-      agents: ["mtls:openshell-k8s-controller"]
+    workspace_provisioners: ["mtls:openshell-k8s-controller"]
 ```
 
-Upgrade the gateway with these values, then create the workspace and check its
-managers:
-
-```shell
-openshell workspace create --name agents
-openshell workspace get agents
-```
-
-The output includes `Managers: mtls:openshell-k8s-controller`.
-
-Set the manager before the workspace has sandboxes, templates, or providers.
-The gateway refuses to start if the list changes while the workspace has any.
-See `workspace_managers` in the
+Upgrade the gateway with these values. To use a workspace that already
+exists, list the controller for it in `workspace_managers` instead, before
+the workspace has sandboxes, templates, or providers. See the
 [gateway configuration reference](/how-it-works/gateways/configuration).
 
 ### Store the Controller's Credentials
 
-Run the controller in its own namespace. If it ran in the namespace it
-watches, deleting that namespace would delete the controller before it could
-clean up. Copy the certificate from the gateway namespace:
+Run the controller in its own namespace. If it ran in a namespace it applies,
+deleting that namespace would delete the controller before it could clean
+up. Copy the certificate from the gateway namespace:
 
 ```shell
-kubectl create namespace agents
 kubectl create namespace openshell-controller
 for f in ca.crt tls.crt tls.key; do
   kubectl -n openshell get secret openshell-k8s-controller-tls \
@@ -135,16 +125,43 @@ OpenShell repository:
 ```shell
 helm install openshell-controller deploy/helm/openshell-k8s-controller \
   --namespace openshell-controller --wait \
-  --set watchNamespace=agents \
   --set gateway.url=https://openshell.openshell.svc:8080 \
-  --set gateway.workspace=agents \
-  --set gateway.tls.secretName=gateway-tls
+  --set gateway.tls.secretName=gateway-tls \
+  --set "secretsNamespaces={agents}"
 ```
 
-The chart installs the CRDs, RBAC, and a Deployment with leader election. It
-can also create ClusterRoles for platform engineers and developers, which you
-bind in each namespace. For every value, see the
+The chart installs the CRDs, RBAC, an admission policy, and a Deployment with
+leader election. It can also create ClusterRoles for platform engineers and
+developers, which you bind in each namespace. For every value, see the
 [chart README](https://github.com/ai-openshell/openshell/tree/main/deploy/helm/openshell-k8s-controller).
+
+### Add a Namespace
+
+Label a namespace with the gateway workspace for its resources:
+
+```shell
+kubectl create namespace agents
+kubectl label namespace agents openshell.ai/workspace=agents
+```
+
+The controller creates workspace `agents` within about 15 seconds. Check that
+it's the manager:
+
+```shell
+openshell workspace get agents
+```
+
+The output includes `Managers: mtls:openshell-k8s-controller`.
+
+The controller reads provider Secrets only in namespaces where a RoleBinding
+grants its Secrets ClusterRole. `secretsNamespaces` creates those
+RoleBindings; for namespaces that come and go, create them with the tooling
+that creates the namespace. Without one, providers there report
+`SecretsForbidden`, and the controller pod isn't ready.
+
+Kubernetes rejects OpenShell resources in a namespace without the label. Each
+namespace needs its own workspace: if two namespaces name the same one, the
+resources in the one labeled later report `WorkspaceConflict`.
 
 ## Declare a Sandbox
 
@@ -252,6 +269,10 @@ Common blocking reasons:
 | `TemplateNotFound` | No template with the name in `templateRef` exists. |
 | `PolicyInvalid` | The inline policy isn't valid. |
 | `SecretNotFound` | A provider refers to a missing Secret or key. |
+| `SecretsForbidden` | The controller has no RoleBinding to read Secrets in the namespace. |
+| `WorkspaceConflict` | Another namespace, labeled earlier, uses the same workspace. |
+| `WorkspaceUnavailable` | The controller can't find or create the workspace on the gateway. |
+| `NamespaceNotEnabled` | The namespace lost its `openshell.ai/workspace` label. |
 | `CreateRejected` | The gateway refused the sandbox, for example because the controller isn't a manager of the workspace. |
 
 ## Delete Resources

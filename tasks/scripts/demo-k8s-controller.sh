@@ -5,7 +5,9 @@
 # End-to-end demo and test of the experimental OpenShellSandbox controller.
 #
 # Creates a throwaway kind cluster, plus a dedicated workspace on an existing
-# gateway, builds the controller image, and installs it with its Helm chart.
+# gateway, labels namespace $DEMO_NAMESPACE with openshell.ai/workspace so the
+# controller watches it, builds the controller image, and installs it with its
+# Helm chart.
 # Then it walks through:
 #   1. Declare a provider backed by a Secret, a template, and a sandbox that
 #      uses both and declares its policy inline, and wait for all three to be Ready. Rotate the Secret and
@@ -169,6 +171,10 @@ echo "Gateway ${GW}; the controller reaches it at ${GATEWAY_URL}; workspace ${WO
 created_cluster=1
 run kind create cluster --name "${CLUSTER}" --kubeconfig "${KCFG}" --wait 120s >/dev/null
 kctl create namespace "${NAMESPACE}" >/dev/null
+# The label opts the namespace in and names the gateway workspace it maps to.
+run kctl label namespace "${NAMESPACE}" "openshell.ai/workspace=${WORKSPACE}" >/dev/null
+# Creating the workspace first lets cleanup delete it. Without it, the
+# controller creates the workspace when it sees the labeled namespace.
 run os workspace create --name "${WORKSPACE}" >/dev/null
 created_workspace=1
 run env IMAGE_TAG="${CONTROLLER_IMAGE_TAG}" bash "${ROOT}/tasks/scripts/build-k8s-controller-image.sh"
@@ -177,15 +183,16 @@ run kind load docker-image "openshell/k8s-controller:${CONTROLLER_IMAGE_TAG}" --
 step "Install the controller with its Helm chart"
 # The controller authenticates to the gateway with this client certificate.
 # It runs in its own namespace, so deleting the watched namespace can't delete
-# the controller before its finalizers finish.
+# the controller before its finalizers finish. secretsNamespaces lets it read
+# the provider Secrets in the watched namespace.
 kctl create namespace "${CONTROLLER_NAMESPACE}" >/dev/null
 kctl create secret generic gateway-tls -n "${CONTROLLER_NAMESPACE}" --from-file=ca.crt="${MTLS_DIR}/ca.crt" \
   --from-file=tls.crt="${MTLS_DIR}/tls.crt" --from-file=tls.key="${MTLS_DIR}/tls.key" >/dev/null
 run helm --kubeconfig "${KCFG}" install "${RELEASE}" "${ROOT}/deploy/helm/openshell-k8s-controller" \
-  --namespace "${CONTROLLER_NAMESPACE}" --wait --timeout 120s --set watchNamespace="${NAMESPACE}" \
+  --namespace "${CONTROLLER_NAMESPACE}" --wait --timeout 120s --set "secretsNamespaces={${NAMESPACE}}" \
   --set image.repository=openshell/k8s-controller --set image.tag="${CONTROLLER_IMAGE_TAG}" \
   --set image.pullPolicy=Never \
-  --set gateway.url="${GATEWAY_URL}" --set gateway.workspace="${WORKSPACE}" \
+  --set gateway.url="${GATEWAY_URL}" \
   --set gateway.tls.secretName=gateway-tls >/dev/null
 run kctl wait --for=condition=Established --timeout=60s \
   crd/openshellsandboxes.openshell.ai crd/openshellsandboxtemplates.openshell.ai \
@@ -196,7 +203,7 @@ for _ in $(seq 30); do
 done
 kctl logs -n "${CONTROLLER_NAMESPACE}" "deployment/${DEPLOYMENT}" | grep -q "acquired Lease" \
   || fail "the controller didn't start reconciling"
-pass "controller deployed with Helm, bound to ${NAMESPACE} -> ${WORKSPACE}"
+pass "controller deployed with Helm; namespace ${NAMESPACE} maps to workspace ${WORKSPACE}"
 
 # ---------------------------------------------------------------------------
 step "1. Declare a provider, a template, and a sandbox that uses both"

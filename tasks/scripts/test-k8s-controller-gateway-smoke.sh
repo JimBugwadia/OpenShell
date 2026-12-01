@@ -35,8 +35,20 @@ kctl() {
   kubectl --context "${KUBE_CONTEXT}" "$@"
 }
 
-kctl get namespace "${OPENSHELL_CONTROLLER_NAMESPACE}" >/dev/null
+# The controller applies a namespace's resources only when the namespace has
+# the label openshell.ai/workspace=<workspace>.
+workspace_label="$(kctl get namespace "${OPENSHELL_CONTROLLER_NAMESPACE}" \
+  -o 'jsonpath={.metadata.labels.openshell\.ai/workspace}')"
+if [ "${workspace_label}" != "${OPENSHELL_CONTROLLER_WORKSPACE}" ]; then
+  echo "ERROR: namespace ${OPENSHELL_CONTROLLER_NAMESPACE} isn't labeled openshell.ai/workspace=${OPENSHELL_CONTROLLER_WORKSPACE}." >&2
+  echo "Run: kubectl label namespace ${OPENSHELL_CONTROLLER_NAMESPACE} openshell.ai/workspace=${OPENSHELL_CONTROLLER_WORKSPACE}" >&2
+  exit 2
+fi
 kctl get crd/openshellsandboxes.openshell.ai >/dev/null
+kctl auth can-i --quiet list namespaces
+kctl auth can-i --quiet get secrets --namespace "${OPENSHELL_CONTROLLER_NAMESPACE}"
+kctl auth can-i --quiet list secrets --namespace "${OPENSHELL_CONTROLLER_NAMESPACE}"
+kctl auth can-i --quiet watch secrets --namespace "${OPENSHELL_CONTROLLER_NAMESPACE}"
 kctl auth can-i --quiet list openshellsandboxes --namespace "${OPENSHELL_CONTROLLER_NAMESPACE}"
 kctl auth can-i --quiet watch openshellsandboxes --namespace "${OPENSHELL_CONTROLLER_NAMESPACE}"
 kctl auth can-i --quiet patch openshellsandboxes --namespace "${OPENSHELL_CONTROLLER_NAMESPACE}"
@@ -61,9 +73,12 @@ if [ -e "${controller_log}" ]; then
 fi
 mkdir -p "${ROOT}/target"
 
+# The controller watches labeled namespaces cluster-wide. The selector limits
+# it to the namespace under test, and port 0 turns off the health endpoint so
+# the local run can't collide with another listener.
 controller_args=(
-  --namespace "${OPENSHELL_CONTROLLER_NAMESPACE}"
-  --workspace "${OPENSHELL_CONTROLLER_WORKSPACE}"
+  --namespace-selector "kubernetes.io/metadata.name=${OPENSHELL_CONTROLLER_NAMESPACE}"
+  --health-port 0
   --gateway "${OPENSHELL_CONTROLLER_GATEWAY}"
 )
 if [ -n "${OPENSHELL_CONTROLLER_TOKEN_FILE:-}" ]; then

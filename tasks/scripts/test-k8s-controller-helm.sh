@@ -4,8 +4,9 @@
 #
 # Installs the openshell-k8s-controller Helm chart in a throwaway kind cluster
 # and tests it against a gateway built from this checkout:
-#   1. The chart installs the CRDs and, with replicaCount=2, two replicas;
-#      exactly one holds the leader Lease.
+#   1. The chart installs the CRDs and, with replicaCount=2, two replicas in
+#      their own namespace; exactly one holds the leader Lease. Namespace
+#      agents opts in with the openshell.ai/workspace label.
 #   2. A template and a sandbox become Ready through the in-cluster controller.
 #   3. Deleting the leader pod hands the Lease to another replica, which
 #      resumes without creating a duplicate sandbox.
@@ -29,6 +30,7 @@ PORT="${HELM_TEST_PORT:-18293}"
 CLUSTER="${HELM_TEST_CLUSTER:-openshell-controller-helm}"
 NAMESPACE=agents
 WORKSPACE=agents
+CONTROLLER_NAMESPACE=openshell-controller
 RELEASE=controller
 FULLNAME="${RELEASE}-openshell-k8s-controller"
 GW_NAME=helm-test
@@ -64,10 +66,10 @@ cleanup() {
   step "Cleaning up"
   if [ "${result}" -ne 0 ] && [ "${created_cluster}" = 1 ]; then
     echo "--- controller logs ---" >&2
-    kctl logs -n "${NAMESPACE}" -l app.kubernetes.io/instance="${RELEASE}" --prefix --tail=40 >&2 || true
+    kctl logs -n "${CONTROLLER_NAMESPACE}" -l app.kubernetes.io/instance="${RELEASE}" --prefix --tail=40 >&2 || true
   fi
   if [ "${result}" -ne 0 ] && [ "${created_cluster}" = 1 ]; then
-    kctl get pods -n "${NAMESPACE}" >&2 || true
+    kctl get pods -n "${CONTROLLER_NAMESPACE}" >&2 || true
   fi
   # Remove any gateway sandbox the test left behind before stopping the gateway.
   if [ -n "${gateway_pid}" ]; then
@@ -116,11 +118,11 @@ wait_for() {
 }
 
 lease_holder() {
-  kctl get lease "${FULLNAME}" -n "${NAMESPACE}" -o 'jsonpath={.spec.holderIdentity}' 2>/dev/null
+  kctl get lease "${FULLNAME}" -n "${CONTROLLER_NAMESPACE}" -o 'jsonpath={.spec.holderIdentity}' 2>/dev/null
 }
 
 set_tls_secret() {
-  kctl create secret generic gateway-tls -n "${NAMESPACE}" \
+  kctl create secret generic gateway-tls -n "${CONTROLLER_NAMESPACE}" \
     --from-file=ca.crt="$1/ca.crt" --from-file=tls.crt="$1/tls.crt" --from-file=tls.key="$1/tls.key" \
     --dry-run=client -o yaml | kctl apply -f - >/dev/null
 }
@@ -185,13 +187,16 @@ created_cluster=1
 kind create cluster --name "${CLUSTER}" --kubeconfig "${KCFG}" --wait 120s >/dev/null 2>&1
 kind load docker-image "${IMAGE}" --name "${CLUSTER}" >/dev/null
 kctl create namespace "${NAMESPACE}" >/dev/null
+# The label opts the namespace in and names the gateway workspace it maps to.
+kctl label namespace "${NAMESPACE}" "openshell.ai/workspace=${WORKSPACE}" >/dev/null
+kctl create namespace "${CONTROLLER_NAMESPACE}" >/dev/null
 set_tls_secret "${STATE}/controller-1"
 helm --kubeconfig "${KCFG}" install "${RELEASE}" "${ROOT}/deploy/helm/openshell-k8s-controller" \
-  -n "${NAMESPACE}" --wait --timeout 120s \
+  -n "${CONTROLLER_NAMESPACE}" --wait --timeout 120s \
   --set image.repository=openshell/k8s-controller --set image.tag="${IMAGE_TAG}" \
   --set image.pullPolicy=Never \
   --set gateway.url="https://host.docker.internal:${PORT}" \
-  --set gateway.workspace="${WORKSPACE}" \
+  --set "secretsNamespaces={${NAMESPACE}}" \
   --set gateway.tls.secretName=gateway-tls \
   --set replicaCount=2 --set credentialReloadSeconds=5 >/dev/null
 kctl wait --for=condition=Established --timeout=60s crd/openshellsandboxes.openshell.ai \
@@ -199,12 +204,12 @@ kctl wait --for=condition=Established --timeout=60s crd/openshellsandboxes.opens
 has_leader() { [ -n "$(lease_holder)" ]; }
 wait_for "a Lease holder" 60 has_leader
 leader="$(lease_holder)"
-pods="$(kctl get pods -n "${NAMESPACE}" -l app.kubernetes.io/instance="${RELEASE}" -o name | sed 's|pod/||')"
+pods="$(kctl get pods -n "${CONTROLLER_NAMESPACE}" -l app.kubernetes.io/instance="${RELEASE}" -o name | sed 's|pod/||')"
 [ "$(echo "${pods}" | wc -l | tr -d ' ')" = 2 ] || fail "expected two controller pods: ${pods}"
 echo "${pods}" | grep -Fxq "${leader}" || fail "Lease holder ${leader} isn't a controller pod"
 acquired=0
 for pod in ${pods}; do
-  kctl logs -n "${NAMESPACE}" "${pod}" | grep -q "acquired Lease" && acquired=$((acquired + 1))
+  kctl logs -n "${CONTROLLER_NAMESPACE}" "${pod}" | grep -q "acquired Lease" && acquired=$((acquired + 1))
 done
 [ "${acquired}" = 1 ] || fail "expected one replica to hold the Lease, found ${acquired}"
 standby="$(echo "${pods}" | grep -Fxv "${leader}")"
@@ -240,7 +245,7 @@ pass "sandbox ${sandbox_id} is Ready"
 
 step "3. Delete the leader; another replica takes over"
 old_leader="${leader}"
-kctl delete pod "${old_leader}" -n "${NAMESPACE}" --wait=false >/dev/null
+kctl delete pod "${old_leader}" -n "${CONTROLLER_NAMESPACE}" --wait=false >/dev/null
 # The leader releases the Lease on shutdown, so another replica takes it
 # without waiting for it to expire: the standby or the Deployment's
 # replacement pod, whichever claims it first.
@@ -248,12 +253,12 @@ new_leader() {
   local holder
   holder="$(lease_holder)"
   [ -n "${holder}" ] && [ "${holder}" != "${old_leader}" ] \
-    && kctl get pod "${holder}" -n "${NAMESPACE}" >/dev/null 2>&1
+    && kctl get pod "${holder}" -n "${CONTROLLER_NAMESPACE}" >/dev/null 2>&1
 }
 wait_for "another replica to take the Lease" 30 new_leader
 leader="$(lease_holder)"
 wait_for "${leader} to log the takeover" 30 \
-  sh -c "kubectl --kubeconfig '${KCFG}' logs -n '${NAMESPACE}' '${leader}' | grep -q 'acquired Lease'"
+  sh -c "kubectl --kubeconfig '${KCFG}' logs -n '${CONTROLLER_NAMESPACE}' '${leader}' | grep -q 'acquired Lease'"
 # A change after the takeover proves the new leader reconciles.
 kctl patch ossbxt agent -n "${NAMESPACE}" --type=merge -p '{"spec":{"environment":{"AGENT_RELEASE":"2"}}}' >/dev/null
 kctl wait --for=jsonpath='{.status.currentRevision}'=agent-r2 --timeout=60s ossbxt/agent -n "${NAMESPACE}" >/dev/null
@@ -266,7 +271,7 @@ kctl wait --for=jsonpath='{.status.currentRevision}'=agent-r2 --timeout=60s ossb
 pass "${leader} took over from ${old_leader}, published agent-r2, and kept sandbox ${sandbox_id}"
 
 step "4. Rotate the controller's client certificate"
-reloads() { kctl logs -n "${NAMESPACE}" "${leader}" | grep -c "reconnected to the gateway with new credentials" || true; }
+reloads() { kctl logs -n "${CONTROLLER_NAMESPACE}" "${leader}" | grep -c "reconnected to the gateway with new credentials" || true; }
 reloaded() { [ "$(reloads)" -gt "${before}" ]; }
 # An identity that isn't the workspace manager: the gateway refuses its changes.
 before="$(reloads)"
@@ -283,7 +288,7 @@ wait_for "the controller to load the new certificate" 150 reloaded
 # The refused publish waits for a recheck; a new change reconciles at once.
 kctl patch ossbxt agent -n "${NAMESPACE}" --type=merge -p '{"spec":{"environment":{"AGENT_RELEASE":"4"}}}' >/dev/null
 kctl wait --for=jsonpath='{.status.currentRevision}'=agent-r4 --timeout=60s ossbxt/agent -n "${NAMESPACE}" >/dev/null
-kctl get pod "${leader}" -n "${NAMESPACE}" -o 'jsonpath={.status.containerStatuses[0].restartCount}' | grep -qx 0 \
+kctl get pod "${leader}" -n "${CONTROLLER_NAMESPACE}" -o 'jsonpath={.status.containerStatuses[0].restartCount}' | grep -qx 0 \
   || fail "the controller restarted"
 pass "after rotation to a new manager certificate, agent-r4 is published without a restart"
 
@@ -294,6 +299,6 @@ kctl delete ossbxt agent -n "${NAMESPACE}" --timeout=120s >/dev/null
   || fail "the gateway sandbox remains"
 [ "$(os sandbox template list --workspace "${WORKSPACE}" | awk 'NR > 1' | wc -l | tr -d ' ')" = 0 ] \
   || fail "template revisions remain"
-helm --kubeconfig "${KCFG}" uninstall "${RELEASE}" -n "${NAMESPACE}" --wait >/dev/null
+helm --kubeconfig "${KCFG}" uninstall "${RELEASE}" -n "${CONTROLLER_NAMESPACE}" --wait >/dev/null
 kctl get crd openshellsandboxes.openshell.ai >/dev/null || fail "uninstall deleted the CRDs"
 pass "gateway objects removed; the CRDs remain after uninstall"
