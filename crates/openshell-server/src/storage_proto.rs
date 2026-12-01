@@ -251,12 +251,16 @@ mod tests {
     // and the public/durable overlap remain unchanged.
     // The service backend HTTP version is part of both schemas. Legacy
     // endpoint records omit it and continue to use HTTP/1.1.
+    // WorkspaceStatus adds field 2, managers, which the gateway fills in on
+    // reads and never stores; stored workspaces decode with it empty.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "edfc80ad192e77e1a9d1e1d6e3342280e4438f8bf7cb49969f580060df9a056a";
+        "948f3795599d8b220702ecabe2b1b819b2f460deaaffb5f541ada8f6f799c41c";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
+    // Workspace records share WorkspaceStatus, so they gain the unstored
+    // managers field.
     const DURABLE_SCHEMA_SHA256: &str =
-        "ca31950286327bc385fae933bbb9e34d3c9191214f9b549c558bba40957fcc65";
+        "34b60e82dc1b69a2d1902c6585f9d606e1497fad613c16890fd4ea609fe66813";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
         "d0eead2cd403f6f52ecd9b7df73ca7db15e84dd847e11bc9d50469970204e589";
     // Encoded with the schema that omitted stable_placeholder. Keep these
