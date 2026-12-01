@@ -1,0 +1,8 @@
+apiVersion: openshell.ai/v1alpha1
+kind: OpenShellSandboxTemplate
+metadata:
+  name: argo-agent
+spec:
+  image: nvcr.io/nvidia/base/ubuntu:24.04
+  environment:
+    AGENT_RELEASE: "1"

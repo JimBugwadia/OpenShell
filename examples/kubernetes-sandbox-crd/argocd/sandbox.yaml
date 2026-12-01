@@ -1,0 +1,7 @@
+apiVersion: openshell.ai/v1alpha1
+kind: OpenShellSandbox
+metadata:
+  name: argo-agent
+spec:
+  templateRef:
+    name: argo-agent
