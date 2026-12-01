@@ -154,15 +154,18 @@ openshell workspace get agents
 
 The output includes `Managers: mtls:openshell-k8s-controller`.
 
-The controller reads provider Secrets only in namespaces where a RoleBinding
-grants its Secrets ClusterRole. `secretsNamespaces` creates those
-RoleBindings; for namespaces that come and go, create them with the tooling
-that creates the namespace. Without one, providers there report
-`SecretsForbidden`, and the controller pod isn't ready.
+The controller reads Secrets only for providers that reference them, and only
+in namespaces where a RoleBinding grants its Secrets ClusterRole. A namespace
+whose providers reference no Secrets, or that has no providers, needs no
+RoleBinding. `secretsNamespaces` creates those RoleBindings; for namespaces
+that come and go, create them with the tooling that creates the namespace.
+Without one, providers that reference Secrets report `SecretsForbidden`, and
+the controller pod isn't ready.
 
 Kubernetes rejects OpenShell resources in a namespace without the label. Each
 namespace needs its own workspace: if two namespaces name the same one, the
-resources in the one labeled later report `WorkspaceConflict`.
+namespace created first keeps it, and resources in the other report
+`WorkspaceConflict`.
 
 ## Declare a Sandbox
 

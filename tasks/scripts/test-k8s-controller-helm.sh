@@ -245,6 +245,16 @@ sandbox_id="$(kctl get ossbx support-agent -n "${NAMESPACE}" -o 'jsonpath={.stat
 [ -n "${sandbox_id}" ] || fail "the sandbox has no gateway ID"
 attempts="$(kctl get ossbx support-agent -n "${NAMESPACE}" -o 'jsonpath={.status.journal.createAttempts}')"
 pass "sandbox ${sandbox_id} is Ready"
+# A labeled namespace without providers needs no Secrets RoleBinding, so the
+# controller stays ready. (Its resources would report WorkspaceConflict.)
+kctl create namespace "${NAMESPACE}-extra" >/dev/null
+kctl label namespace "${NAMESPACE}-extra" "openshell.ai/workspace=${WORKSPACE}" >/dev/null
+# Three failed probes, 10 seconds apart, would mark the pod unready.
+sleep 35
+kctl wait --for=condition=Ready --timeout=1s "pod/${leader}" -n "${CONTROLLER_NAMESPACE}" >/dev/null \
+  || fail "a labeled namespace without a Secrets RoleBinding made the controller unready"
+kctl delete namespace "${NAMESPACE}-extra" --wait=false >/dev/null
+pass "a labeled namespace without providers needs no Secrets RoleBinding"
 
 step "3. Delete the leader; another replica takes over"
 old_leader="${leader}"

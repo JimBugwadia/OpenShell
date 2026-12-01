@@ -22,11 +22,16 @@ baseline. To run in the cluster, install the
 The controller applies the resources in each namespace labeled
 `openshell.ai/workspace=<workspace>` to that gateway workspace. It watches
 the labeled namespaces. When one is labeled, relabeled, or unlabeled, it
-creates any workspace that doesn't exist, starts or stops a metadata-only
-Secret watch in that namespace, and reconciles the namespace's resources at
-once. Every `--namespace-resync-seconds` (default 60), it checks all labeled
-namespaces again, which retries workspaces the gateway couldn't create. `--namespace-selector` adds a label selector,
-for clusters where several gateways each have a controller.
+creates any workspace that doesn't exist and reconciles the namespace's
+resources at once. Every `--namespace-resync-seconds` (default 60), it checks
+all labeled namespaces again, which retries workspaces the gateway couldn't
+create. `--namespace-selector` adds a label selector, for clusters where
+several gateways each have a controller.
+
+A labeled namespace with a provider that references a Secret also gets a
+metadata-only Secret watch, so a rotated Secret reaches the gateway at once.
+The watch starts when such a provider first reads its Secret and stops when
+the namespace has none, so a namespace without one needs no RoleBinding.
 
 - Of two namespaces with the same label value, the one created first keeps
   the workspace. Resources in the other report `WorkspaceConflict`, and an
@@ -39,8 +44,8 @@ for clusters where several gateways each have a controller.
 - Changing a namespace's label value blocks its submitted sandboxes with
   `BindingChanged`.
 - `/readyz` on `--health-port` (default 8081) reports not ready, with the
-  reasons in the body, while the leader can't list namespaces, read Secrets in
-  a labeled namespace, or find or create a workspace. A replica waiting for
+  reasons in the body, while the leader can't list namespaces, read Secrets
+  that a provider references, or find or create a workspace. A replica waiting for
   the Lease is ready.
 
 With `--leader-election-lease <name>`, the controllers run only in the replica

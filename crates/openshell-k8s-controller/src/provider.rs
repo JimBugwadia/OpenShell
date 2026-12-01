@@ -453,6 +453,17 @@ pub async fn sync(
     })
 }
 
+/// True when `spec` reads any Secret.
+#[must_use]
+pub fn references_any_secret(spec: &ProviderSpec) -> bool {
+    !spec.credentials.is_empty()
+        || spec
+            .refresh
+            .iter()
+            .flat_map(|r| r.material.iter())
+            .any(|m| m.secret_key_ref.is_some())
+}
+
 /// True when `spec` reads the named Secret.
 #[must_use]
 pub fn references_secret(spec: &ProviderSpec, secret: &str) -> bool {

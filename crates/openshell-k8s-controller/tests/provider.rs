@@ -12,7 +12,7 @@ use openshell_k8s_controller::{
     provider::{
         CredentialSource, Desired, MaterialSource, ProviderGateway, ProviderSpec, ProviderStatus,
         RefreshSource, RefreshStrategy, SecretData, SecretKeyRef, SecretReader, SecretsError,
-        Source, Step, references_secret, sync,
+        Source, Step, references_any_secret, references_secret, sync,
     },
     provider_crd,
 };
@@ -354,6 +354,25 @@ fn secret_references_include_refresh_material() {
     assert!(references_secret(&declared, "nvidia-credentials"));
     assert!(references_secret(&declared, "oauth"));
     assert!(!references_secret(&declared, "other"));
+}
+
+#[test]
+fn a_provider_without_secret_references_needs_no_secrets() {
+    let mut declared = spec();
+    assert!(references_any_secret(&declared));
+    declared.credentials.clear();
+    declared.refresh = vec![RefreshSource {
+        credential: "ACCESS_TOKEN".into(),
+        strategy: RefreshStrategy::OAuth2RefreshToken,
+        material: vec![MaterialSource {
+            name: "client_id".into(),
+            value: Some("agent".into()),
+            secret_key_ref: None,
+        }],
+    }];
+    assert!(!references_any_secret(&declared));
+    declared.refresh[0].material[0].secret_key_ref = Some(reference("oauth", "client-id"));
+    assert!(references_any_secret(&declared));
 }
 
 #[test]

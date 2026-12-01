@@ -891,6 +891,8 @@ trait SecretSource: Send + Sync {
 struct KubeSecretSource {
     client: Client,
     namespaces: Arc<Namespaces>,
+    /// Asks the namespace sync to start the namespace's Secret watch.
+    reads: futures::channel::mpsc::UnboundedSender<()>,
 }
 
 impl SecretSource for KubeSecretSource {
@@ -899,6 +901,7 @@ impl SecretSource for KubeSecretSource {
             api: Api::namespaced(self.client.clone(), namespace),
             namespace: namespace.to_owned(),
             namespaces: Arc::clone(&self.namespaces),
+            reads: self.reads.clone(),
         })
     }
 }
@@ -908,11 +911,13 @@ struct KubeSecrets {
     api: Api<Secret>,
     namespace: String,
     namespaces: Arc<Namespaces>,
+    reads: futures::channel::mpsc::UnboundedSender<()>,
 }
 
 #[async_trait]
 impl SecretReader for KubeSecrets {
     async fn read(&self, name: &str) -> Result<Option<SecretData>, SecretsError> {
+        let _ = self.reads.unbounded_send(());
         let secret = match self.api.get_opt(name).await {
             Ok(secret) => {
                 self.namespaces
@@ -1710,8 +1715,13 @@ struct NamespaceSync {
 
 impl NamespaceSync {
     /// Syncs when a labeled namespace changes, and every `interval` to retry
-    /// workspaces the gateway couldn't create.
-    async fn run(self: Arc<Self>, interval: Duration) {
+    /// workspaces the gateway couldn't create. Starts Secret watches when
+    /// providers read Secrets.
+    async fn run(
+        self: Arc<Self>,
+        interval: Duration,
+        mut secret_reads: futures::channel::mpsc::UnboundedReceiver<()>,
+    ) {
         let api: Api<Namespace> = Api::all(self.client.clone());
         let mut events = watcher(api, watcher::Config::default().labels(&self.selector))
             .default_backoff()
@@ -1737,6 +1747,11 @@ impl NamespaceSync {
                     None => return,
                 },
                 _ = timer.tick() => {}
+                // A provider read a Secret; make sure its namespace is watched.
+                Some(()) = secret_reads.next() => {
+                    self.update_secret_watches();
+                    continue;
+                }
             }
             self.sync_once().await;
         }
@@ -1796,21 +1811,36 @@ impl NamespaceSync {
                 enabled.problem = Some(Problem::WorkspaceUnavailable);
             }
         }
-        let enabled: HashSet<String> = assigned.keys().cloned().collect();
         let changed = self.namespaces.replace(assigned);
         self.reconcile_namespaces(&changed);
+        self.update_secret_watches();
+    }
+
+    /// Runs a Secret watch in each opted-in namespace that has a provider
+    /// referencing a Secret, and stops the others. A namespace without such a
+    /// provider needs no `RoleBinding`, so it mustn't report that it lacks one.
+    fn update_secret_watches(&self) {
+        let needed: HashSet<String> = self
+            .providers
+            .state()
+            .iter()
+            .filter(|provider| provider::references_any_secret(&provider.spec))
+            .filter_map(|provider| provider.namespace())
+            .filter(|namespace| self.namespaces.get(namespace).is_some())
+            .collect();
         let mut watches = self
             .secret_watches
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         watches.retain(|namespace, watch| {
-            let keep = enabled.contains(namespace);
+            let keep = needed.contains(namespace);
             if !keep {
                 watch.abort();
+                self.namespaces.set_secrets_forbidden(namespace, false);
             }
             keep
         });
-        for namespace in enabled {
+        for namespace in needed {
             watches.entry(namespace.clone()).or_insert_with(|| {
                 tokio::spawn(watch_secrets(
                     Api::namespaced(self.client.clone(), &namespace),
@@ -2061,7 +2091,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     });
     sync.sync_once().await;
-    tokio::spawn(Arc::clone(&sync).run(Duration::from_secs(args.namespace_resync_seconds)));
+    let (secret_reads, secret_read_events) = futures::channel::mpsc::unbounded();
+    tokio::spawn(Arc::clone(&sync).run(
+        Duration::from_secs(args.namespace_resync_seconds),
+        secret_read_events,
+    ));
     leading.store(true, Ordering::Relaxed);
     let context = Arc::new(Context {
         client: client.clone(),
@@ -2069,6 +2103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         secrets: Arc::new(KubeSecretSource {
             client: client.clone(),
             namespaces: Arc::clone(&sync.namespaces),
+            reads: secret_reads,
         }),
         gateway: gateway.clone(),
         template_gateway: gateway.clone(),
