@@ -9,7 +9,7 @@ The OpenShell resources are granted through a ClusterRoleBinding, not a
 RoleBinding in each namespace. Deleting a namespace deletes its RoleBindings
 in no particular order; if the binding went first, the controller could no
 longer remove its finalizers and the namespace would never finish deleting.
-The binding covers only openshell.ai resources and listing namespaces; the
+The binding covers only openshell.ai resources and watching namespaces; the
 controller applies resources only in namespaces labeled
 openshell.ai/workspace.
 */}}
@@ -22,7 +22,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["namespaces"]
-    verbs: ["list"]
+    verbs: ["list", "watch"]
   - apiGroups: ["openshell.ai"]
     resources: ["openshellsandboxes", "openshellproviders"]
     verbs: ["list", "watch", "patch"]

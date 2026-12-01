@@ -20,10 +20,12 @@ baseline. To run in the cluster, install the
 ## Namespaces
 
 The controller applies the resources in each namespace labeled
-`openshell.ai/workspace=<workspace>` to that gateway workspace. Every
-`--namespace-resync-seconds` (default 15), it lists the labeled namespaces,
-creates any workspace that doesn't exist, and starts or stops a metadata-only
-Secret watch in each namespace. `--namespace-selector` adds a label selector,
+`openshell.ai/workspace=<workspace>` to that gateway workspace. It watches
+the labeled namespaces. When one is labeled, relabeled, or unlabeled, it
+creates any workspace that doesn't exist, starts or stops a metadata-only
+Secret watch in that namespace, and reconciles the namespace's resources at
+once. Every `--namespace-resync-seconds` (default 60), it checks all labeled
+namespaces again, which retries workspaces the gateway couldn't create. `--namespace-selector` adds a label selector,
 for clusters where several gateways each have a controller.
 
 - Of two namespaces with the same label value, the one created first keeps

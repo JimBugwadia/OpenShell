@@ -144,7 +144,8 @@ kubectl create namespace agents
 kubectl label namespace agents openshell.ai/workspace=agents
 ```
 
-The controller creates workspace `agents` within about 15 seconds. Check that
+The controller watches namespaces and creates workspace `agents` within a few
+seconds. Check that
 it's the manager:
 
 ```shell

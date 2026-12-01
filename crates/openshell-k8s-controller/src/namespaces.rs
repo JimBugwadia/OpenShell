@@ -94,6 +94,19 @@ pub fn assign(labeled: &[Labeled]) -> BTreeMap<String, Enabled> {
         .collect()
 }
 
+/// The namespaces whose mapping differs between `old` and `new`.
+#[must_use]
+pub fn changed(
+    old: &BTreeMap<String, Enabled>,
+    new: &BTreeMap<String, Enabled>,
+) -> BTreeSet<String> {
+    old.keys()
+        .chain(new.keys())
+        .filter(|namespace| old.get(*namespace) != new.get(*namespace))
+        .cloned()
+        .collect()
+}
+
 /// The opted-in namespaces, shared by the reconcilers.
 #[derive(Debug, Default)]
 pub struct Namespaces {
@@ -135,8 +148,10 @@ impl Namespaces {
             .collect()
     }
 
-    /// Replaces the mappings after listing namespaces.
-    pub fn replace(&self, enabled: BTreeMap<String, Enabled>) {
+    /// Replaces the mappings after listing namespaces. Returns the namespaces
+    /// that opted in, opted out, or changed workspace or problem, whose
+    /// resources must be reconciled again.
+    pub fn replace(&self, enabled: BTreeMap<String, Enabled>) -> BTreeSet<String> {
         *self
             .list_failed
             .write()
@@ -145,7 +160,10 @@ impl Namespaces {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|namespace| enabled.contains_key(namespace));
-        *self.enabled.write().unwrap_or_else(PoisonError::into_inner) = enabled;
+        let mut current = self.enabled.write().unwrap_or_else(PoisonError::into_inner);
+        let changed = changed(&current, &enabled);
+        *current = enabled;
+        changed
     }
 
     /// Records that listing namespaces failed.
@@ -243,6 +261,33 @@ mod tests {
         assert_eq!(assigned["team-b"].problem, Some(Problem::WorkspaceConflict));
         assert_eq!(assigned["team-c"].problem, Some(Problem::InvalidWorkspace));
         assert_eq!(assigned["team-d"].problem, None);
+    }
+
+    #[test]
+    fn replace_reports_namespaces_that_opt_in_out_or_change() {
+        let enabled = |workspace: &str, problem| Enabled {
+            workspace: workspace.into(),
+            problem,
+        };
+        let namespaces = Namespaces::with(BTreeMap::from([
+            ("same".to_owned(), enabled("same", None)),
+            ("removed".to_owned(), enabled("removed", None)),
+            ("relabeled".to_owned(), enabled("old", None)),
+            (
+                "fixed".to_owned(),
+                enabled("fixed", Some(Problem::WorkspaceUnavailable)),
+            ),
+        ]));
+        let changed = namespaces.replace(BTreeMap::from([
+            ("same".to_owned(), enabled("same", None)),
+            ("added".to_owned(), enabled("added", None)),
+            ("relabeled".to_owned(), enabled("new", None)),
+            ("fixed".to_owned(), enabled("fixed", None)),
+        ]));
+        assert_eq!(
+            changed.into_iter().collect::<Vec<_>>(),
+            ["added", "fixed", "relabeled", "removed"]
+        );
     }
 
     #[test]

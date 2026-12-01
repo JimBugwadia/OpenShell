@@ -16,7 +16,7 @@ The chart installs:
 - The three OpenShell CRDs, generated from the controller binary. They're kept
   when you uninstall the release.
 - A ServiceAccount; a ClusterRole and ClusterRoleBinding for the OpenShell
-  resources and for listing namespaces; and a Role for the leader Lease in the
+  resources and for watching namespaces; and a Role for the leader Lease in the
   release namespace. The OpenShell resources are granted cluster-wide so that
   deleting a namespace can't remove the controller's access before its
   finalizers finish.
@@ -129,7 +129,7 @@ again.
 | `gateway.token.key` | `token` | Key of the token in the Secret. |
 | `secretsNamespaces` | `[]` | Namespaces where the chart lets the controller read Secrets. |
 | `namespaceSelector` | `""` | Extra label selector for the namespaces this release applies. |
-| `namespaceResyncSeconds` | `15` | Seconds between checks for namespaces that opt in or out. |
+| `namespaceResyncSeconds` | `60` | Seconds between full checks of the labeled namespaces. The controller also watches them, so this mainly retries workspaces the gateway couldn't create. |
 | `admissionPolicy.enabled` | `true` | Reject OpenShell resources in unlabeled namespaces. Set `false` in every release but one. |
 | `healthPort` | `8081` | Port of the `/readyz` endpoint. |
 | `replicaCount` | `1` | Replicas. More than one requires `leaderElection.enabled`. |

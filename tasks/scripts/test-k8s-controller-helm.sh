@@ -187,8 +187,6 @@ created_cluster=1
 kind create cluster --name "${CLUSTER}" --kubeconfig "${KCFG}" --wait 120s >/dev/null 2>&1
 kind load docker-image "${IMAGE}" --name "${CLUSTER}" >/dev/null
 kctl create namespace "${NAMESPACE}" >/dev/null
-# The label opts the namespace in and names the gateway workspace it maps to.
-kctl label namespace "${NAMESPACE}" "openshell.ai/workspace=${WORKSPACE}" >/dev/null
 kctl create namespace "${CONTROLLER_NAMESPACE}" >/dev/null
 set_tls_secret "${STATE}/controller-1"
 helm --kubeconfig "${KCFG}" install "${RELEASE}" "${ROOT}/deploy/helm/openshell-k8s-controller" \
@@ -216,6 +214,10 @@ standby="$(echo "${pods}" | grep -Fxv "${leader}")"
 pass "${leader} leads; ${standby} waits"
 
 step "2. A template and a sandbox become Ready"
+# The label opts the namespace in and names the gateway workspace it maps to.
+# The controller watches namespaces, so it applies the template within seconds
+# of the label, not at its next periodic check.
+kctl label namespace "${NAMESPACE}" "openshell.ai/workspace=${WORKSPACE}" >/dev/null
 cat <<EOF | kctl apply -f - >/dev/null
 apiVersion: openshell.ai/v1alpha1
 kind: OpenShellSandboxTemplate
@@ -236,7 +238,8 @@ spec:
   templateRef:
     name: agent
 EOF
-kctl wait --for=condition=Ready --timeout=60s ossbxt/agent -n "${NAMESPACE}" >/dev/null
+kctl wait --for=condition=Ready --timeout=10s ossbxt/agent -n "${NAMESPACE}" >/dev/null \
+  || fail "the template wasn't Ready within 10s of labeling its namespace"
 kctl wait --for=condition=Ready --timeout=300s ossbx/support-agent -n "${NAMESPACE}" >/dev/null
 sandbox_id="$(kctl get ossbx support-agent -n "${NAMESPACE}" -o 'jsonpath={.status.sandboxId}')"
 [ -n "${sandbox_id}" ] || fail "the sandbox has no gateway ID"

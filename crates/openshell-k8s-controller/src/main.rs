@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc, PoisonError,
@@ -25,7 +25,7 @@ use kube::{
 use kube_runtime::{
     Controller, WatchStreamExt,
     controller::{self, Action},
-    reflector::ObjectRef,
+    reflector::{ObjectRef, Store},
     watcher,
 };
 use openshell_k8s_controller::{
@@ -72,9 +72,10 @@ struct Args {
     print_crd: bool,
     #[arg(long, required_unless_present = "print_crd")]
     gateway: Option<String>,
-    /// Seconds between checks for namespaces that opt in or out with the
-    /// `openshell.ai/workspace` label.
-    #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..))]
+    /// Seconds between full checks of the namespaces labeled
+    /// `openshell.ai/workspace`. The controller also watches them, so this
+    /// mainly retries workspaces the gateway couldn't create.
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     namespace_resync_seconds: u64,
     /// Extra label selector for the namespaces this controller applies, such
     /// as `openshell.ai/gateway=prod`, when several gateways share a cluster.
@@ -1671,7 +1672,24 @@ fn unix_now() -> Result<i64, Error> {
         .ok_or(Error::Identity)
 }
 
-type ProviderTrigger = futures::channel::mpsc::UnboundedSender<ObjectRef<OpenShellProvider>>;
+type Trigger<K> = futures::channel::mpsc::UnboundedSender<ObjectRef<K>>;
+type ProviderTrigger = Trigger<OpenShellProvider>;
+
+/// Sends each cached resource in `namespaces` to its controller.
+fn trigger_in<K>(store: &Store<K>, trigger: &Trigger<K>, namespaces: &BTreeSet<String>)
+where
+    K: kube::Resource + Clone + 'static,
+    K::DynamicType: Default + Eq + std::hash::Hash + Clone,
+{
+    for object in store.state() {
+        if object
+            .namespace()
+            .is_some_and(|namespace| namespaces.contains(&namespace))
+        {
+            let _ = trigger.unbounded_send(ObjectRef::from_obj(object.as_ref()));
+        }
+    }
+}
 
 /// Finds the namespaces that opt in, makes sure each one's workspace exists
 /// on the gateway, and keeps a Secret watch running in each.
@@ -1679,19 +1697,60 @@ struct NamespaceSync {
     client: Client,
     gateway: Arc<RpcGateway>,
     namespaces: Arc<Namespaces>,
-    providers: kube_runtime::reflector::Store<OpenShellProvider>,
+    providers: Store<OpenShellProvider>,
     trigger: ProviderTrigger,
+    sandboxes: Store<OpenShellSandbox>,
+    sandbox_trigger: Trigger<OpenShellSandbox>,
+    templates: Store<OpenShellSandboxTemplate>,
+    template_trigger: Trigger<OpenShellSandboxTemplate>,
     secret_watches: std::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     /// Label selector for opted-in namespaces.
     selector: String,
 }
 
 impl NamespaceSync {
+    /// Syncs when a labeled namespace changes, and every `interval` to retry
+    /// workspaces the gateway couldn't create.
     async fn run(self: Arc<Self>, interval: Duration) {
+        let api: Api<Namespace> = Api::all(self.client.clone());
+        let mut events = watcher(api, watcher::Config::default().labels(&self.selector))
+            .default_backoff()
+            .boxed();
+        let mut timer = tokio::time::interval(interval);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick is immediate, and main already synced once.
+        timer.tick().await;
         loop {
-            tokio::time::sleep(interval).await;
+            tokio::select! {
+                event = events.next() => match event {
+                    // A namespace that loses the label arrives as a Delete.
+                    Some(Ok(
+                        watcher::Event::Apply(_)
+                        | watcher::Event::Delete(_)
+                        | watcher::Event::InitDone,
+                    )) => {}
+                    Some(Ok(watcher::Event::Init | watcher::Event::InitApply(_))) => continue,
+                    Some(Err(error)) => {
+                        eprintln!("watching namespaces failed: {}", watch_failure(&error));
+                        continue;
+                    }
+                    None => return,
+                },
+                _ = timer.tick() => {}
+            }
             self.sync_once().await;
         }
+    }
+
+    /// Reconciles the resources in namespaces whose mapping changed, so they
+    /// don't wait for their next requeue.
+    fn reconcile_namespaces(&self, changed: &BTreeSet<String>) {
+        if changed.is_empty() {
+            return;
+        }
+        trigger_in(&self.sandboxes, &self.sandbox_trigger, changed);
+        trigger_in(&self.templates, &self.template_trigger, changed);
+        trigger_in(&self.providers, &self.trigger, changed);
     }
 
     async fn sync_once(&self) {
@@ -1738,7 +1797,8 @@ impl NamespaceSync {
             }
         }
         let enabled: HashSet<String> = assigned.keys().cloned().collect();
-        self.namespaces.replace(assigned);
+        let changed = self.namespaces.replace(assigned);
+        self.reconcile_namespaces(&changed);
         let mut watches = self
             .secret_watches
             .lock()
@@ -1809,7 +1869,7 @@ async fn watch_secrets(
     api: Api<kube::core::PartialObjectMeta<Secret>>,
     namespace: String,
     namespaces: Arc<Namespaces>,
-    providers: kube_runtime::reflector::Store<OpenShellProvider>,
+    providers: Store<OpenShellProvider>,
     trigger: ProviderTrigger,
 ) {
     let nudge = |secret: Option<&str>| {
@@ -1973,13 +2033,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Api::<OpenShellProvider>::all(client.clone()),
         watcher::Config::default(),
     );
+    let sandbox_controller = Controller::new(
+        Api::<OpenShellSandbox>::all(client.clone()),
+        watcher::Config::default(),
+    );
+    let template_controller = Controller::new(
+        Api::<OpenShellSandboxTemplate>::all(client.clone()),
+        watcher::Config::default(),
+    );
     let (secret_trigger, secret_changes) = futures::channel::mpsc::unbounded();
+    let (sandbox_trigger, sandbox_namespace_changes) = futures::channel::mpsc::unbounded();
+    let (template_trigger, template_namespace_changes) = futures::channel::mpsc::unbounded();
     let sync = Arc::new(NamespaceSync {
         client: client.clone(),
         gateway: gateway.clone(),
         namespaces: Arc::clone(&namespaces),
         providers: provider_controller.store(),
         trigger: secret_trigger,
+        sandboxes: sandbox_controller.store(),
+        sandbox_trigger,
+        templates: template_controller.store(),
+        template_trigger,
         secret_watches: std::sync::Mutex::default(),
         selector: match args.namespace_selector.as_deref().map(str::trim) {
             Some(extra) if !extra.is_empty() => format!("{WORKSPACE_LABEL},{extra}"),
@@ -2005,24 +2079,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         watches: Some(watches),
     });
     let config = controller::Config::default().concurrency(args.max_concurrent_reconciles);
-    let sandboxes = Controller::new(
-        Api::<OpenShellSandbox>::all(client.clone()),
-        watcher::Config::default(),
-    )
-    .reconcile_on(status_changes)
-    .with_config(config.clone())
-    .shutdown_on_signal()
-    .run(reconcile, error_policy, Arc::clone(&context))
-    .for_each(|result| report("sandboxes", result));
-    let templates = Controller::new(
-        Api::<OpenShellSandboxTemplate>::all(client),
-        watcher::Config::default(),
-    )
-    .with_config(config.clone())
-    .shutdown_on_signal()
-    .run(reconcile_template, error_policy, Arc::clone(&context))
-    .for_each(|result| report("templates", result));
-    // A Secret change reconciles every provider that references the Secret.
+    let sandboxes = sandbox_controller
+        .reconcile_on(status_changes)
+        .reconcile_on(sandbox_namespace_changes)
+        .with_config(config.clone())
+        .shutdown_on_signal()
+        .run(reconcile, error_policy, Arc::clone(&context))
+        .for_each(|result| report("sandboxes", result));
+    let templates = template_controller
+        .reconcile_on(template_namespace_changes)
+        .with_config(config.clone())
+        .shutdown_on_signal()
+        .run(reconcile_template, error_policy, Arc::clone(&context))
+        .for_each(|result| report("templates", result));
+    // A Secret change reconciles every provider that references the Secret,
+    // and a namespace change every provider in the namespace.
     let providers = provider_controller
         .reconcile_on(secret_changes)
         .with_config(config)

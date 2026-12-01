@@ -42,8 +42,9 @@ secretsNamespaces: []
 # openshell.ai/gateway=prod. Set it when several gateways share a cluster.
 namespaceSelector: ""
 
-# -- Seconds between checks for namespaces that opt in or out.
-namespaceResyncSeconds: 15
+# -- Seconds between full checks of the labeled namespaces. The controller also
+# watches them, so this mainly retries workspaces the gateway couldn't create.
+namespaceResyncSeconds: 60
 
 admissionPolicy:
   # -- Reject OpenShell resources in namespaces without a valid

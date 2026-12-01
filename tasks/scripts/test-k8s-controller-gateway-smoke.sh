@@ -46,6 +46,7 @@ if [ "${workspace_label}" != "${OPENSHELL_CONTROLLER_WORKSPACE}" ]; then
 fi
 kctl get crd/openshellsandboxes.openshell.ai >/dev/null
 kctl auth can-i --quiet list namespaces
+kctl auth can-i --quiet watch namespaces
 kctl auth can-i --quiet get secrets --namespace "${OPENSHELL_CONTROLLER_NAMESPACE}"
 kctl auth can-i --quiet list secrets --namespace "${OPENSHELL_CONTROLLER_NAMESPACE}"
 kctl auth can-i --quiet watch secrets --namespace "${OPENSHELL_CONTROLLER_NAMESPACE}"
