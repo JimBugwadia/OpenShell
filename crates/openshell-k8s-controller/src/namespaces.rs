@@ -137,7 +137,10 @@ impl Namespaces {
 
     /// Replaces the mappings after listing namespaces.
     pub fn replace(&self, enabled: BTreeMap<String, Enabled>) {
-        *self.list_failed.write().unwrap_or_else(PoisonError::into_inner) = false;
+        *self
+            .list_failed
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = false;
         self.secrets_forbidden
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -147,7 +150,10 @@ impl Namespaces {
 
     /// Records that listing namespaces failed.
     pub fn list_failed(&self) {
-        *self.list_failed.write().unwrap_or_else(PoisonError::into_inner) = true;
+        *self
+            .list_failed
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = true;
     }
 
     /// Records whether the controller may read the namespace's Secrets.
@@ -178,7 +184,11 @@ impl Namespaces {
     #[must_use]
     pub fn health_problems(&self) -> Vec<String> {
         let mut problems = Vec::new();
-        if *self.list_failed.read().unwrap_or_else(PoisonError::into_inner) {
+        if *self
+            .list_failed
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
             problems.push("can't list namespaces; check the controller's RBAC".to_owned());
         }
         for namespace in self
@@ -230,10 +240,7 @@ mod tests {
             labeled("team-d", "other", "2026-11-03T00:00:00Z"),
         ]);
         assert_eq!(assigned["team-a"].problem, None);
-        assert_eq!(
-            assigned["team-b"].problem,
-            Some(Problem::WorkspaceConflict)
-        );
+        assert_eq!(assigned["team-b"].problem, Some(Problem::WorkspaceConflict));
         assert_eq!(assigned["team-c"].problem, Some(Problem::InvalidWorkspace));
         assert_eq!(assigned["team-d"].problem, None);
     }

@@ -919,8 +919,7 @@ impl SecretReader for KubeSecrets {
                 secret
             }
             Err(kube::Error::Api(status)) if status.code == 403 => {
-                self.namespaces
-                    .set_secrets_forbidden(&self.namespace, true);
+                self.namespaces.set_secrets_forbidden(&self.namespace, true);
                 return Err(SecretsError);
             }
             Err(_) => return Err(SecretsError),
@@ -1151,9 +1150,35 @@ async fn reconcile(object: Arc<OpenShellSandbox>, context: Arc<Context>) -> Resu
         Some(Enabled { workspace, problem }) if problem != Some(Problem::InvalidWorkspace) => {
             (workspace, problem.map(Problem::reason))
         }
-        _ => match recorded {
+        enabled => match recorded {
             Some(recorded) if deleting && has_finalizer => (recorded, None),
-            _ => return Ok(Action::requeue(NAMESPACE_WAIT)),
+            _ => {
+                // A sandbox with a status reports why it's held. One without a
+                // status has no journal yet, and the admission policy keeps
+                // new ones out of namespaces that haven't opted in.
+                if let Some(status) = object.status.as_ref()
+                    && !deleting
+                {
+                    let reason = if enabled.is_some() {
+                        Problem::InvalidWorkspace.reason()
+                    } else {
+                        "NamespaceNotEnabled"
+                    };
+                    if status.reason != reason {
+                        let mut status = status.clone();
+                        status.phase = "Blocked".into();
+                        status.reason = reason.into();
+                        let store = KubePersistence {
+                            api: api.clone(),
+                            object: Mutex::new((*object).clone()),
+                            now: unix_now()?,
+                            report_gateway_phase: context.report_gateway_phase,
+                        };
+                        store.save(&status).await?;
+                    }
+                }
+                return Ok(Action::requeue(NAMESPACE_WAIT));
+            }
         },
     };
     if !has_finalizer {
@@ -1162,19 +1187,18 @@ async fn reconcile(object: Arc<OpenShellSandbox>, context: Arc<Context>) -> Resu
         }
         let mut finalizers = object.finalizers().to_vec();
         finalizers.push(FINALIZER.into());
-        api
-            .patch(
-                &name,
-                &PatchParams::default(),
-                &Patch::Merge(json!({
-                    "metadata": {
-                        "resourceVersion": object.resource_version(),
-                        "uid": object.uid(),
-                        "finalizers": finalizers
-                    }
-                })),
-            )
-            .await?;
+        api.patch(
+            &name,
+            &PatchParams::default(),
+            &Patch::Merge(json!({
+                "metadata": {
+                    "resourceVersion": object.resource_version(),
+                    "uid": object.uid(),
+                    "finalizers": finalizers
+                }
+            })),
+        )
+        .await?;
         // Observe the acknowledged finalizer before persisting/submitting intent.
         return Ok(Action::requeue(Duration::from_secs(1)));
     }
@@ -1279,17 +1303,17 @@ async fn reconcile(object: Arc<OpenShellSandbox>, context: Arc<Context>) -> Resu
             .filter(|f| f.as_str() != FINALIZER)
             .collect();
         api.patch(
-                &name,
-                &PatchParams::default(),
-                &Patch::Merge(json!({
-                    "metadata": {
-                        "resourceVersion": current.resource_version(),
-                        "uid": current.uid(),
-                        "finalizers": finalizers
-                    }
-                })),
-            )
-            .await?;
+            &name,
+            &PatchParams::default(),
+            &Patch::Merge(json!({
+                "metadata": {
+                    "resourceVersion": current.resource_version(),
+                    "uid": current.uid(),
+                    "finalizers": finalizers
+                }
+            })),
+        )
+        .await?;
         return Ok(Action::await_change());
     }
     if !deleting && status.sandbox_id.is_some() {
@@ -1678,7 +1702,10 @@ impl NamespaceSync {
         {
             Ok(list) => list,
             Err(error) => {
-                eprintln!("listing namespaces failed: {}", describe_code(api_code(&error)));
+                eprintln!(
+                    "listing namespaces failed: {}",
+                    describe_code(api_code(&error))
+                );
                 self.namespaces.list_failed();
                 return;
             }
@@ -1742,9 +1769,11 @@ impl NamespaceSync {
     async fn ensure_workspace(&self, name: &str) -> bool {
         let found = tokio::time::timeout(
             CALL_TIMEOUT,
-            self.gateway.grpc().get_workspace(proto::GetWorkspaceRequest {
-                name: name.to_owned(),
-            }),
+            self.gateway
+                .grpc()
+                .get_workspace(proto::GetWorkspaceRequest {
+                    name: name.to_owned(),
+                }),
         )
         .await;
         match found {
@@ -1940,8 +1969,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         open: std::sync::Mutex::default(),
         trigger,
     });
-    let provider_controller =
-        Controller::new(Api::<OpenShellProvider>::all(client.clone()), watcher::Config::default());
+    let provider_controller = Controller::new(
+        Api::<OpenShellProvider>::all(client.clone()),
+        watcher::Config::default(),
+    );
     let (secret_trigger, secret_changes) = futures::channel::mpsc::unbounded();
     let sync = Arc::new(NamespaceSync {
         client: client.clone(),
@@ -2337,15 +2368,36 @@ mod tests {
             .unwrap();
         assert_eq!(*calls.lock().unwrap(), vec!["finalizers", "status"]);
         let reason = |object: &SharedObject| {
-            object.lock().unwrap().status.as_ref().unwrap().reason.clone()
+            object
+                .lock()
+                .unwrap()
+                .status
+                .as_ref()
+                .unwrap()
+                .reason
+                .clone()
         };
         assert_eq!(reason(&object), "WorkspaceConflict");
 
         // Once the conflict is resolved, the sandbox is created.
         context.namespaces.replace(conflicted(None));
         let third = object.lock().unwrap().clone();
-        reconcile(Arc::new(third), context).await.unwrap();
+        reconcile(Arc::new(third), Arc::clone(&context))
+            .await
+            .unwrap();
         assert!(calls.lock().unwrap().contains(&"create"));
+
+        // A submitted sandbox reports that its namespace lost the label.
+        context
+            .namespaces
+            .replace(std::collections::BTreeMap::new());
+        let fourth = object.lock().unwrap().clone();
+        reconcile(Arc::new(fourth), context).await.unwrap();
+        assert_eq!(reason(&object), "NamespaceNotEnabled");
+        assert_eq!(
+            object.lock().unwrap().status.as_ref().unwrap().phase,
+            "Blocked"
+        );
     }
 
     #[tokio::test]

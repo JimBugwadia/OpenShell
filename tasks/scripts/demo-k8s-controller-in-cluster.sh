@@ -295,7 +295,7 @@ run kubectl wait --for=jsonpath='{.status.reason}'=SecretsForbidden osprov/githu
 run kubectl -n "${CONTROLLER_NAMESPACE}" wait --for=condition=Ready=false pod \
   -l app.kubernetes.io/instance="${RELEASE}" --timeout=60s
 pass "without a RoleBinding, the provider reports SecretsForbidden and the controller isn't ready"
-run kubectl create rolebinding "${DEPLOYMENT}" -n team-b \
+run kubectl create rolebinding "${DEPLOYMENT}-secrets" -n team-b \
   --clusterrole="${DEPLOYMENT}-${CONTROLLER_NAMESPACE}-secrets" \
   --serviceaccount="${CONTROLLER_NAMESPACE}:${DEPLOYMENT}"
 run kubectl wait --for=condition=Ready osprov/github -n team-b --timeout=120s

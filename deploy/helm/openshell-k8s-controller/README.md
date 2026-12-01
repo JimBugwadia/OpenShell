@@ -77,7 +77,7 @@ its Secrets:
 
 ```shell
 kubectl label namespace agents openshell.ai/workspace=agents
-kubectl create rolebinding openshell-controller-openshell-k8s-controller -n agents \
+kubectl create rolebinding openshell-controller-openshell-k8s-controller-secrets -n agents \
   --clusterrole=openshell-controller-openshell-k8s-controller-openshell-controller-secrets \
   --serviceaccount=openshell-controller:openshell-controller-openshell-k8s-controller
 ```

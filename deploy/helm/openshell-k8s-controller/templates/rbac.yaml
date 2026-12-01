@@ -68,12 +68,17 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch"]
+{{- /*
+The -secrets suffix keeps this name apart from the namespaced Role binding of
+earlier releases: roleRef is immutable, so reusing that name would fail the
+upgrade.
+*/}}
 {{- range .Values.secretsNamespaces }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ $fullname }}
+  name: {{ $fullname }}-secrets
   namespace: {{ . }}
   labels:
     {{- include "openshell-k8s-controller.labels" $ | nindent 4 }}
