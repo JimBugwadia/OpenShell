@@ -4,9 +4,20 @@ This walkthrough builds OpenShell from your checkout, installs it on a kind
 cluster, and runs agent sandboxes declared as Kubernetes resources. It takes
 about 30 minutes, most of it building images.
 
-`tasks/scripts/demo-k8s-controller-in-cluster.sh` runs the same steps, checks
-each result, and deletes the cluster. Add `DEMO_PAUSE=1` to pause between steps
-when you present, and `E2E_ARGOCD=1` to also run the Argo CD steps.
+[`demo.sh`](demo.sh) runs the same steps, checks each result, and deletes the
+cluster. Add `DEMO_PAUSE=1` to pause between steps when you present,
+`E2E_ARGOCD=1` to also run the Argo CD steps, and `E2E_KEEP_CLUSTER=1` to keep
+the cluster:
+
+```shell
+DEMO_PAUSE=1 examples/kubernetes-sandbox-crd/demo.sh
+```
+
+| File | Purpose |
+|---|---|
+| `README.md` | This walkthrough |
+| `demo.sh` | Runs the walkthrough and checks each step |
+| `argocd/` | Sample template and sandbox that the Argo CD step syncs |
 
 ## How it fits together
 

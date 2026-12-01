@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Runs examples/kubernetes-sandbox-crd: installs everything in one kind
+# Runs the walkthrough in README.md: installs everything in one kind
 # cluster and checks it, following the runbook's steps:
 #   1. Create a kind cluster with Cilium as the CNI, so NetworkPolicy is
 #      enforced, and install cert-manager and the Agent Sandbox controller.
