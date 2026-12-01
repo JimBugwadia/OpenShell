@@ -145,6 +145,10 @@ pub(super) async fn handle_create_workspace(
     state: &Arc<ServerState>,
     request: Request<CreateWorkspaceRequest>,
 ) -> Result<Response<CreateWorkspaceResponse>, Status> {
+    let creator = request
+        .extensions()
+        .get::<Principal>()
+        .and_then(crate::auth::workspace_managers::manager_id);
     let req = request.into_inner();
 
     validate_workspace_name(&req.name)?;
@@ -152,13 +156,26 @@ pub(super) async fn handle_create_workspace(
     let now_ms = current_time_ms();
     let workspace_id = uuid::Uuid::new_v4().to_string();
 
+    // A provisioner becomes the manager of each workspace it creates, unless
+    // the configuration already names that workspace's managers.
+    let mut annotations = HashMap::new();
+    if !state.config.workspace_managers.contains_key(&req.name)
+        && let Some(id) = creator
+        && state.config.workspace_provisioners.contains(&id)
+    {
+        annotations.insert(
+            crate::auth::workspace_managers::MANAGERS_CONFIG_ANNOTATION.to_string(),
+            crate::auth::workspace_managers::canonical(&[id]),
+        );
+    }
+
     let workspace = Workspace {
         metadata: Some(ObjectMeta {
             id: workspace_id.clone(),
             name: req.name,
             created_time: openshell_core::time::timestamp_from_millis(now_ms).ok(),
             labels: req.labels,
-            annotations: HashMap::new(),
+            annotations,
             resource_version: 0,
             workspace: String::new(),
             deletion_time: None,
@@ -244,14 +261,15 @@ pub(super) async fn handle_get_workspace(
     }))
 }
 
-/// Report the configured `workspace_managers` for `workspace` in its status.
-/// The list comes from the gateway configuration, so it's never stored.
+/// Report the workspace's managers in its status: its `workspace_managers`
+/// entry, or else the provisioner recorded on it. Status isn't stored.
 fn with_managers(state: &ServerState, mut workspace: Workspace) -> Workspace {
     let managers = state
         .config
         .workspace_managers
         .get(workspace.object_name())
         .cloned()
+        .or_else(|| crate::auth::workspace_managers::recorded_on_workspace(&workspace))
         .unwrap_or_default();
     workspace.status.get_or_insert_with(Default::default).managers = managers;
     workspace

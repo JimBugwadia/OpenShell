@@ -399,6 +399,10 @@ pub struct Config {
     /// `mtls:<certificate CN>` or `oidc:<sub>`. A workspace without an entry
     /// allows any authorized caller.
     pub workspace_managers: BTreeMap<String, Vec<String>>,
+    /// Identities, written like `workspace_managers` entries, that become the
+    /// manager of each workspace they create. The gateway records the manager
+    /// on the workspace, so it needs no configuration change per workspace.
+    pub workspace_provisioners: Vec<String>,
     /// Workspace secret activation and reveal settings.
     pub workspace_secrets: WorkspaceSecretsConfig,
 
@@ -1339,6 +1343,7 @@ impl Config {
             enable_websocket_tunnel: false,
             enable_sandbox_updates: false,
             workspace_managers: BTreeMap::new(),
+            workspace_provisioners: Vec::new(),
             workspace_secrets: WorkspaceSecretsConfig::default(),
             gateway_interceptors: Vec::new(),
             provider_profile_sources: vec![GatewayProviderProfileSourceConfig::User],

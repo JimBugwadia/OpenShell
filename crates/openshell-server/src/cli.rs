@@ -595,6 +595,12 @@ fn prepare_server_config_with_drivers(
     {
         config.workspace_managers = managers;
     }
+    if let Some(provisioners) = file
+        .as_ref()
+        .and_then(|f| f.openshell.gateway.workspace_provisioners.clone())
+    {
+        config.workspace_provisioners = provisioners;
+    }
     if let Some(audit) = file
         .as_ref()
         .and_then(|f| f.openshell.gateway.audit.clone())

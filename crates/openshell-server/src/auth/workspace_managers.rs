@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use openshell_core::proto::{Provider, Sandbox, SandboxWorkloadTemplate};
+use openshell_core::proto::{Provider, Sandbox, SandboxWorkloadTemplate, Workspace};
 use prost::Message;
 
 use crate::auth::identity::{Identity, IdentityProvider};
@@ -30,6 +30,75 @@ pub const MANAGERS_CONFIG_ANNOTATION: &str = "internal.openshell.ai/workspace-ma
 /// Error message for callers that aren't a workspace's managers.
 pub const NOT_A_MANAGER: &str =
     "this workspace is managed by another identity; use it to make this change";
+
+/// Managers recorded on a workspace when a provisioner created it, from the
+/// same annotation that objects carry. `None` when it has none.
+#[must_use]
+pub fn recorded_on_workspace(workspace: &Workspace) -> Option<Vec<String>> {
+    workspace
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.annotations.get(MANAGERS_CONFIG_ANNOTATION))
+        .and_then(|recorded| serde_json::from_str::<Vec<String>>(recorded).ok())
+        .filter(|managers| !managers.is_empty())
+}
+
+/// The managers of `workspace`: its `workspace_managers` entry, or else the
+/// managers recorded on it when a provisioner created it.
+///
+/// # Errors
+///
+/// Returns the store failure that prevented reading the workspace.
+pub async fn for_workspace(
+    store: &Store,
+    configured: &BTreeMap<String, Vec<String>>,
+    workspace: &str,
+) -> Result<Vec<String>, crate::persistence::PersistenceError> {
+    if let Some(managers) = configured.get(workspace) {
+        return Ok(managers.clone());
+    }
+    Ok(store
+        .get_message_by_name::<Workspace>("", workspace)
+        .await?
+        .as_ref()
+        .and_then(recorded_on_workspace)
+        .unwrap_or_default())
+}
+
+/// Every workspace's managers: the configured lists, plus those recorded on
+/// workspaces that provisioners created.
+///
+/// # Errors
+///
+/// Returns a description of the store failure.
+pub async fn all(
+    store: &Store,
+    configured: &BTreeMap<String, Vec<String>>,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let mut managers = configured.clone();
+    let mut cursor = None;
+    loop {
+        let records = store
+            .list_by_type_after(Workspace::object_type(), cursor.as_ref(), SCAN_PAGE_SIZE)
+            .await
+            .map_err(|error| format!("could not read workspace managers: {error}"))?;
+        cursor = records.last().map(ObjectCursor::from);
+        for record in &records {
+            let workspace = Workspace::decode(record.payload.as_slice()).map_err(|error| {
+                format!(
+                    "could not read workspace managers: workspace {} is unreadable: {error}",
+                    record.name
+                )
+            })?;
+            if let Some(recorded) = recorded_on_workspace(&workspace) {
+                managers.entry(record.name.clone()).or_insert(recorded);
+            }
+        }
+        if records.len() < SCAN_PAGE_SIZE as usize {
+            return Ok(managers);
+        }
+    }
+}
 
 /// Error message for a manager changing another manager's object.
 pub const NOT_THE_RECORDED_MANAGER: &str =

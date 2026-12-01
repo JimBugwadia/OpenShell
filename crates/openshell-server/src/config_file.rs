@@ -180,6 +180,9 @@ pub struct GatewayFileSection {
     /// entry allow any authorized caller.
     #[serde(default)]
     pub workspace_managers: Option<BTreeMap<String, Vec<String>>>,
+    /// Identities that become the manager of each workspace they create.
+    #[serde(default)]
+    pub workspace_provisioners: Option<Vec<String>>,
     /// Explicit activation only after every serving gateway supports workspace secrets.
     #[serde(default)]
     pub enable_workspace_secrets: Option<bool>,
@@ -1642,24 +1645,35 @@ fn parse_and_validate(path: &Path, contents: &str) -> Result<ConfigFile, ConfigF
     }
     // A malformed manager entry matches no caller and would block every write,
     // and an empty list would look restrictive while allowing everyone.
+    let unqualified = |manager: &String| {
+        !crate::auth::workspace_managers::MANAGER_ID_PREFIXES
+            .iter()
+            .any(|prefix| {
+                manager
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| !rest.is_empty())
+            })
+    };
     if let Some(workspaces) = &file.openshell.gateway.workspace_managers
         && workspaces.iter().any(|(workspace, managers)| {
-            workspace.trim().is_empty()
-                || managers.is_empty()
-                || managers.iter().any(|manager| {
-                    !crate::auth::workspace_managers::MANAGER_ID_PREFIXES
-                        .iter()
-                        .any(|prefix| {
-                            manager
-                                .strip_prefix(prefix)
-                                .is_some_and(|rest| !rest.is_empty())
-                        })
-                })
+            workspace.trim().is_empty() || managers.is_empty() || managers.iter().any(unqualified)
         })
     {
         return Err(ConfigFileError::InvalidValue {
             field: "openshell.gateway.workspace_managers",
             message: "must map each workspace name to a non-empty list of <provider>:<subject> entries, where provider is oidc, mtls, operator, cloudflare_access, or local_dev",
+        });
+    }
+    if file
+        .openshell
+        .gateway
+        .workspace_provisioners
+        .as_ref()
+        .is_some_and(|provisioners| provisioners.iter().any(unqualified))
+    {
+        return Err(ConfigFileError::InvalidValue {
+            field: "openshell.gateway.workspace_provisioners",
+            message: "must list <provider>:<subject> entries, where provider is oidc, mtls, operator, cloudflare_access, or local_dev",
         });
     }
     // A zero-sized lock pool would time out every guarded mutation.
@@ -3137,6 +3151,24 @@ sessions = ["mtls:sessions"]
         ] {
             let tmp = write_tmp(&format!(
                 "[openshell.gateway.workspace_managers]\nagents = {value}\n"
+            ));
+            assert!(load(tmp.path()).is_err(), "{value} must be rejected");
+        }
+    }
+
+    #[test]
+    fn parses_and_validates_workspace_provisioners() {
+        let tmp = write_tmp(
+            "[openshell.gateway]\nworkspace_provisioners = [\"mtls:openshell-k8s-controller\"]\n",
+        );
+        let file = load(tmp.path()).expect("valid provisioners parse");
+        assert_eq!(
+            file.openshell.gateway.workspace_provisioners,
+            Some(vec!["mtls:openshell-k8s-controller".to_string()])
+        );
+        for value in [r#"["openshell-k8s-controller"]"#, r#"["mtls:"]"#] {
+            let tmp = write_tmp(&format!(
+                "[openshell.gateway]\nworkspace_provisioners = {value}\n"
             ));
             assert!(load(tmp.path()).is_err(), "{value} must be rejected");
         }

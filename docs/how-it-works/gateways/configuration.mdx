@@ -309,6 +309,9 @@ enable_sandbox_updates = false
 # templates, and providers. Omit a workspace to allow any authorized caller.
 # workspace_managers = { agents = ["mtls:openshell-k8s-controller"] }
 
+# Identities that become the manager of each workspace they create.
+# workspace_provisioners = ["mtls:openshell-k8s-controller"]
+
 # Activate only after every gateway that can serve traffic supports workspace secrets.
 enable_workspace_secrets = false
 # Let mTLS operators read workspace secret values.
@@ -757,6 +760,22 @@ agents = ["mtls:openshell-k8s-controller"]
 
 To see a workspace's managers, run `openshell workspace get <name>`. The
 `Managers` line lists them; it's missing when the workspace has none.
+
+`workspace_provisioners` lists identities that become the manager of each
+workspace they create, so a new workspace needs no configuration change or
+restart. The Kubernetes controller uses it to create a workspace for each
+namespace that opts in:
+
+```toml
+[openshell.gateway]
+workspace_provisioners = ["mtls:openshell-k8s-controller"]
+```
+
+The gateway records the provisioner on the workspace when it creates it, and
+the list can't change afterward. A `workspace_managers` entry for the same
+workspace takes precedence. A provisioner still needs permission to create
+workspaces, which takes the admin role when one is configured; an existing
+workspace keeps the managers it has.
 
 Write each identity as `<provider>:<subject>`. The subject is the client
 certificate CN for `mtls` and `operator`, and the token's `sub` claim for

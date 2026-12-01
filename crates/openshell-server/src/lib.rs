@@ -904,7 +904,10 @@ pub(crate) async fn run_server(
     let store = Arc::new(store);
     // Changing a managers list would hand existing objects to a different
     // writer, so it's allowed only while the workspace has none.
-    auth::workspace_managers::verify_unchanged(&store, &config.workspace_managers)
+    let managers = auth::workspace_managers::all(&store, &config.workspace_managers)
+        .await
+        .map_err(Error::config)?;
+    auth::workspace_managers::verify_unchanged(&store, &managers)
         .await
         .map_err(Error::config)?;
     let credentials = credentials::CredentialRuntime::from_config_file_with_store(

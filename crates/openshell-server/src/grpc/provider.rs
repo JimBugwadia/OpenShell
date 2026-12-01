@@ -2939,7 +2939,10 @@ async fn require_provider_manager(
     workspace: &str,
     name: &str,
 ) -> Result<(), Status> {
-    if !state.config.workspace_managers.contains_key(workspace) {
+    if super::sandbox::workspace_managers(state, workspace)
+        .await?
+        .is_empty()
+    {
         return Ok(());
     }
     let provider = state
@@ -2954,7 +2957,8 @@ async fn require_provider_manager(
             workspace,
             provider.metadata.as_ref(),
             false,
-        ),
+        )
+        .await,
         None => Ok(()),
     }
 }
@@ -2984,7 +2988,7 @@ pub(super) async fn handle_create_provider(
         );
         return Err(Status::invalid_argument("provider is required"));
     };
-    super::sandbox::require_workspace_manager(state, &principal, &workspace)?;
+    super::sandbox::require_workspace_manager(state, &principal, &workspace).await?;
     // Record the creator, so only it can change the provider in a workspace
     // with managers.
     let metadata =
@@ -3001,7 +3005,7 @@ pub(super) async fn handle_create_provider(
     crate::auth::workspace_managers::stamp(
         &mut metadata.annotations,
         &principal,
-        super::sandbox::managers_in_effect(state, &workspace),
+        super::sandbox::managers_in_effect(state, &workspace).await?,
     );
     if !provider.credential_handles.is_empty() {
         return Err(Status::invalid_argument(

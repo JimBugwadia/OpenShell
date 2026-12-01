@@ -202,7 +202,7 @@ pub(super) async fn fetch_and_authorize_sandbox(
 /// Rejects a change to `sandbox` from anyone but the manager recorded on it,
 /// when its workspace has managers. `emergency` allows operators and admins
 /// to stop or delete it.
-pub(super) fn require_recorded_manager(
+pub(super) async fn require_recorded_manager(
     state: &ServerState,
     principal: &crate::auth::principal::Principal,
     sandbox: &Sandbox,
@@ -215,24 +215,46 @@ pub(super) fn require_recorded_manager(
         sandbox.metadata.as_ref(),
         emergency,
     )
+    .await
+}
+
+/// The managers of `workspace`, configured or recorded on it; empty when any
+/// authorized caller may make changes there.
+pub(super) async fn workspace_managers(
+    state: &ServerState,
+    workspace: &str,
+) -> Result<Vec<String>, Status> {
+    crate::auth::workspace_managers::for_workspace(
+        &state.store,
+        &state.config.workspace_managers,
+        workspace,
+    )
+    .await
+    .map_err(|error| super::persistence_error_to_status(error, "workspace managers lookup"))
+}
+
+async fn manager_checks(
+    state: &ServerState,
+    workspace: &str,
+) -> Result<crate::auth::workspace_managers::WorkspaceManagers, Status> {
+    let managers = workspace_managers(state, workspace).await?;
+    Ok(crate::auth::workspace_managers::WorkspaceManagers::new(
+        std::collections::BTreeMap::from([(workspace.to_string(), managers)]),
+        state.admin_role.clone(),
+    ))
 }
 
 /// Rejects a change to an object in `workspace` from anyone but the manager
 /// recorded in its `metadata`, when the workspace has managers.
-pub(super) fn require_object_manager(
+pub(super) async fn require_object_manager(
     state: &ServerState,
     principal: &crate::auth::principal::Principal,
     workspace: &str,
     metadata: Option<&ObjectMeta>,
     emergency: bool,
 ) -> Result<(), Status> {
-    use crate::auth::workspace_managers::{
-        MANAGER_ANNOTATION, NOT_THE_RECORDED_MANAGER, WorkspaceManagers,
-    };
-    let managers = WorkspaceManagers::new(
-        state.config.workspace_managers.clone(),
-        state.admin_role.clone(),
-    );
+    use crate::auth::workspace_managers::{MANAGER_ANNOTATION, NOT_THE_RECORDED_MANAGER};
+    let managers = manager_checks(state, workspace).await?;
     let recorded = metadata
         .and_then(|metadata| metadata.annotations.get(MANAGER_ANNOTATION))
         .map(String::as_str);
@@ -245,17 +267,16 @@ pub(super) fn require_object_manager(
 
 /// Rejects creating objects in `workspace` from anyone but its managers,
 /// when it has them.
-pub(super) fn require_workspace_manager(
+pub(super) async fn require_workspace_manager(
     state: &ServerState,
     principal: &crate::auth::principal::Principal,
     workspace: &str,
 ) -> Result<(), Status> {
-    use crate::auth::workspace_managers::{NOT_A_MANAGER, WorkspaceManagers};
-    let managers = WorkspaceManagers::new(
-        state.config.workspace_managers.clone(),
-        state.admin_role.clone(),
-    );
-    if managers.permits_changes(principal, workspace) {
+    use crate::auth::workspace_managers::NOT_A_MANAGER;
+    if manager_checks(state, workspace)
+        .await?
+        .permits_changes(principal, workspace)
+    {
         Ok(())
     } else {
         Err(Status::permission_denied(NOT_A_MANAGER))
@@ -263,14 +284,13 @@ pub(super) fn require_workspace_manager(
 }
 
 /// Canonical managers list for `workspace`, recorded on each new object.
-pub(super) fn managers_in_effect(state: &ServerState, workspace: &str) -> String {
-    crate::auth::workspace_managers::canonical(
-        state
-            .config
-            .workspace_managers
-            .get(workspace)
-            .map_or(&[][..], Vec::as_slice),
-    )
+pub(super) async fn managers_in_effect(
+    state: &ServerState,
+    workspace: &str,
+) -> Result<String, Status> {
+    Ok(crate::auth::workspace_managers::canonical(
+        &workspace_managers(state, workspace).await?,
+    ))
 }
 
 /// [`resolve_and_authorize_sandbox_name`] for a change only the sandbox's
@@ -285,7 +305,7 @@ pub(super) async fn resolve_and_authorize_sandbox_change(
     let sandbox =
         resolve_and_authorize_sandbox_name(state, principal, sandbox_name, workspace, min_role)
             .await?;
-    require_recorded_manager(state, principal, &sandbox, false)?;
+    require_recorded_manager(state, principal, &sandbox, false).await?;
     Ok(sandbox)
 }
 
@@ -301,7 +321,7 @@ pub(super) async fn resolve_and_authorize_sandbox_stop(
     let sandbox =
         resolve_and_authorize_sandbox_name(state, principal, sandbox_name, workspace, min_role)
             .await?;
-    require_recorded_manager(state, principal, &sandbox, true)?;
+    require_recorded_manager(state, principal, &sandbox, true).await?;
     Ok(sandbox)
 }
 
@@ -546,7 +566,7 @@ pub(super) async fn handle_begin_rootfs_tar_staging(
     let workspace = super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
         .await?
         .ensure_active()?;
-    require_workspace_manager(state, &principal, &workspace)?;
+    require_workspace_manager(state, &principal, &workspace).await?;
 
     let subject = principal_subject(&principal)?;
     let slot = state.compute.rootfs_tar_staging().begin(
@@ -689,8 +709,8 @@ async fn handle_create_sandbox_inner(
     let workspace = super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
         .await?
         .ensure_active()?;
-    require_workspace_manager(state, &principal, &workspace)?;
-    let managers_in_effect = managers_in_effect(state, &workspace);
+    require_workspace_manager(state, &principal, &workspace).await?;
+    let managers_in_effect = managers_in_effect(state, &workspace).await?;
 
     let (mut spec, created_from_workload_template) = if workload_template_name.is_empty() {
         let spec = request
@@ -1378,12 +1398,12 @@ pub(super) async fn handle_create_sandbox_template(
             "template.metadata.name is required",
         ));
     }
-    require_workspace_manager(state, &principal, &workspace)?;
+    require_workspace_manager(state, &principal, &workspace).await?;
     let mut annotations = metadata.annotations;
     crate::auth::workspace_managers::stamp(
         &mut annotations,
         &principal,
-        managers_in_effect(state, &workspace),
+        managers_in_effect(state, &workspace).await?,
     );
 
     let mut resolved = template;
@@ -1571,7 +1591,8 @@ pub(super) async fn handle_delete_sandbox_template(
             &workspace,
             template.metadata.as_ref(),
             false,
-        )?;
+        )
+        .await?;
     }
     let deleted = state
         .store
@@ -2081,8 +2102,8 @@ async fn handle_delete_sandbox_inner(
         .await
         .map_err(|error| Status::internal(format!("fetch sandbox failed: {error}")))?
     {
-        require_recorded_manager(state, &principal, &sandbox, true)?;
-        if state.config.workspace_managers.contains_key(&workspace) {
+        require_recorded_manager(state, &principal, &sandbox, true).await?;
+        if !workspace_managers(state, &workspace).await?.is_empty() {
             // Delete the sandbox whose manager was checked, never a replacement.
             preconditions.expected_sandbox_id = Some(sandbox.object_id().to_string());
         }
@@ -8538,6 +8559,88 @@ mod tests {
                 .get(crate::auth::workspace_managers::MANAGERS_CONFIG_ANNOTATION)),
             Some(&"[]".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn a_provisioner_manages_the_workspaces_it_creates() {
+        use crate::auth::principal::test_support::user;
+        let mut state = test_server_state().await;
+        Arc::get_mut(&mut state)
+            .expect("unique state")
+            .config
+            .workspace_provisioners = vec!["oidc:dev-user".to_string()];
+        let create_workspace = |request: Request<openshell_core::proto::CreateWorkspaceRequest>| {
+            let state = state.clone();
+            async move {
+                crate::grpc::workspace::handle_create_workspace(&state, request)
+                    .await
+                    .expect("workspace created")
+                    .into_inner()
+                    .workspace
+                    .expect("workspace")
+            }
+        };
+        let request = |name: &str| openshell_core::proto::CreateWorkspaceRequest {
+            request_id: String::new(),
+            name: name.to_string(),
+            labels: HashMap::new(),
+        };
+        let created = create_workspace(authed_request(request("team-a"))).await;
+        assert_eq!(
+            created.status.expect("status").managers,
+            vec!["oidc:dev-user".to_string()]
+        );
+        // A workspace that someone else creates stays unmanaged.
+        let mut other = Request::new(request("team-b"));
+        other.extensions_mut().insert(user("someone-else"));
+        let unmanaged = create_workspace(other).await;
+        assert!(unmanaged.status.expect("status").managers.is_empty());
+
+        let create = |workspace: &str| CreateSandboxRequest {
+            request_id: String::new(),
+            name: String::new(),
+            spec: Some(SandboxSpec::default()),
+            labels: HashMap::new(),
+            annotations: HashMap::new(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(workspace)),
+            await_main_process_attachment: false,
+            workload_template: String::new(),
+            service_exposures: Vec::new(),
+        };
+        let mut denied = Request::new(create("team-a"));
+        denied.extensions_mut().insert(user("someone-else"));
+        let denied = handle_create_sandbox(&state, denied)
+            .await
+            .expect_err("only the provisioner changes its workspace");
+        assert_eq!(
+            denied.message(),
+            crate::auth::workspace_managers::NOT_A_MANAGER
+        );
+        let sandbox = handle_create_sandbox(&state, authed_request(create("team-a")))
+            .await
+            .expect("the provisioner creates sandboxes in its workspace")
+            .into_inner()
+            .sandbox
+            .expect("created sandbox");
+        assert_eq!(
+            sandbox.metadata.as_ref().and_then(|metadata| metadata
+                .annotations
+                .get(crate::auth::workspace_managers::MANAGERS_CONFIG_ANNOTATION)),
+            Some(&r#"["oidc:dev-user"]"#.to_string())
+        );
+
+        // The recorded list survives a restart: the startup check reads it
+        // from the workspace and finds the sandbox consistent with it.
+        let managers = crate::auth::workspace_managers::all(&state.store, &std::collections::BTreeMap::new())
+            .await
+            .expect("managers");
+        assert_eq!(
+            managers.get("team-a"),
+            Some(&vec!["oidc:dev-user".to_string()])
+        );
+        crate::auth::workspace_managers::verify_unchanged(&state.store, &managers)
+            .await
+            .expect("recorded managers match the sandbox");
     }
 
     #[tokio::test]
