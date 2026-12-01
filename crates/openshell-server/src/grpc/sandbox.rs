@@ -8631,9 +8631,10 @@ mod tests {
 
         // The recorded list survives a restart: the startup check reads it
         // from the workspace and finds the sandbox consistent with it.
-        let managers = crate::auth::workspace_managers::all(&state.store, &std::collections::BTreeMap::new())
-            .await
-            .expect("managers");
+        let managers =
+            crate::auth::workspace_managers::all(&state.store, &std::collections::BTreeMap::new())
+                .await
+                .expect("managers");
         assert_eq!(
             managers.get("team-a"),
             Some(&vec!["oidc:dev-user".to_string()])

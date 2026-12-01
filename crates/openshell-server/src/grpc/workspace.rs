@@ -271,7 +271,10 @@ fn with_managers(state: &ServerState, mut workspace: Workspace) -> Workspace {
         .cloned()
         .or_else(|| crate::auth::workspace_managers::recorded_on_workspace(&workspace))
         .unwrap_or_default();
-    workspace.status.get_or_insert_with(Default::default).managers = managers;
+    workspace
+        .status
+        .get_or_insert_with(Default::default)
+        .managers = managers;
     workspace
 }
 

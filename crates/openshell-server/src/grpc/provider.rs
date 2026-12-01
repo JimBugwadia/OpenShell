@@ -2951,14 +2951,16 @@ async fn require_provider_manager(
         .await
         .map_err(|e| Status::internal(format!("fetch provider failed: {e}")))?;
     match provider {
-        Some(provider) => super::sandbox::require_object_manager(
-            state,
-            principal,
-            workspace,
-            provider.metadata.as_ref(),
-            false,
-        )
-        .await,
+        Some(provider) => {
+            super::sandbox::require_object_manager(
+                state,
+                principal,
+                workspace,
+                provider.metadata.as_ref(),
+                false,
+            )
+            .await
+        }
         None => Ok(()),
     }
 }
