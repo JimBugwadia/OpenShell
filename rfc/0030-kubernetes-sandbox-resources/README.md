@@ -8,6 +8,7 @@ links:
   - https://github.com/ai-openshell/openshell/issues/1719
   - https://github.com/ai-openshell/openshell/issues/5847
   - https://github.com/ai-openshell/openshell/issues/3362
+  - https://github.com/ai-openshell/openshell/pull/5518
 ---
 
 # RFC 0030 - Kubernetes Resources for Sandboxes, Templates, and Providers
@@ -21,8 +22,13 @@ RFC number from that issue.
 ## Summary
 
 This RFC adds an optional Kubernetes controller and three custom resources in
-`openshell.ai/v1alpha1`: `OpenShellSandbox`, `OpenShellSandboxTemplate`, and
-`OpenShellProvider`. You declare long-lived agents in Git, deliver them with
+the API group `openshell.ai/v1alpha1`:
+
+- `OpenShellSandbox`
+- `OpenShellSandboxTemplate`
+- `OpenShellProvider`
+
+You declare long-lived agents in Git, deliver them with
 Argo CD or Flux, govern them with Kubernetes RBAC and admission policy, and
 wait for them with `kubectl wait`. The controller is an ordinary client of the
 gateway's public gRPC API, the same API that the CLI and SDKs use. It never
@@ -59,7 +65,7 @@ The Kubernetes compute driver creates `agents.x-k8s.io/Sandbox` objects, but
 they describe pods and the driver owns them. They don't carry policy,
 providers, or templates, so they can't serve as the declared intent.
 
-https://github.com/ai-openshell/openshell/issues/5062 proposed serving
+<https://github.com/ai-openshell/openshell/issues/5062> proposed serving
 sandboxes from an aggregated API server in the gateway. Reviewers preferred
 custom resources and a controller that calls the gateway API, because a
 controller supports more than one gateway in a cluster, needs no change to how
@@ -71,7 +77,7 @@ workspaces, and a component that operators install and run.
 ## Non-goals
 
 - **Installing or upgrading the gateway.**
-  https://github.com/ai-openshell/openshell/issues/5847 proposes an operator for
+  <https://github.com/ai-openshell/openshell/issues/5847> proposes an operator for
   that. The controller works with a gateway installed by the Helm chart, the
   operator, or any other way.
 - **Sandboxes created on demand.** Sandboxes created for each user, session,
@@ -197,6 +203,24 @@ existing sandboxes keep the revision they started with.
 `status.currentRevision` records the latest. A `templateRef` can also name a
 gateway template that has no resource.
 
+Templates don't expose warm pools in `v1alpha1`. The gateway derives a warm
+pool from a template's startup tuning, `ready_within` and `max_burst`
+(<https://github.com/ai-openshell/openshell/pull/5518>), and a pool serves only
+the template it came from. Without tuning, the gateway keeps no spare
+runtimes, so the controller's revisions cost nothing. A later `spec.startup`
+field with `readyWithin` and `maxBurst` must keep pools from following old
+revisions:
+
+- **Only the current revision carries startup tuning.** When the controller
+  publishes a new revision, it removes the tuning from the previous one, and
+  the gateway drains that pool's unclaimed runtimes. Sandboxes that still run
+  an old revision are unaffected.
+- **The controller deletes superseded revisions that no sandbox uses**, so
+  revision history doesn't grow without bound.
+- **A new revision starts cold.** Its pool fills after it's published, so
+  frequent template changes reduce the benefit of warm pools. Status reports
+  the revision, so a rollout can wait for the new pool.
+
 **`OpenShellProvider`** declares a provider with references to Kubernetes
 Secrets, for both credentials and per-provider refresh material. The resource
 never holds a value. Its `type` can't change.
@@ -252,10 +276,10 @@ certificate, issued by the gateway's CA, with `CN=openshell-k8s-controller`".
 It isn't a Kubernetes ServiceAccount; see [Open questions](#open-questions)
 for that option.
 
-In a managed workspace, only its managers can create, delete, stop, start,
-suspend, resume, or update sandboxes; attach or detach providers; expose
-services; approve or edit policy drafts; create or delete templates; and
-create, update, or delete providers. Other authorized callers can still list
+In a managed workspace, only its managers can `create`, `delete`, `stop`, `start`,
+`suspend`, `resume`, or `update` sandboxes; `attach` or `detach` providers; expose
+services; `approve` or `edit` policy drafts; `create` or `delete` templates; and
+`create`, `update`, or `delete` providers. Other authorized callers can still list
 and inspect these objects, read logs, and run commands with `sandbox exec`.
 Operators, and users with the configured admin role, keep an emergency stop
 and delete. The controller then reports the sandbox as missing and doesn't
@@ -313,12 +337,13 @@ sequenceDiagram
   `DeleteSandboxRequest` makes the gateway delete the sandbox only if its ID
   matches. The controller never deletes a sandbox that replaced the one it
   created.
-- **Status describes the declaration.** Each resource has a `Ready`
+- **`Ready` describes the declaration.** Each resource has a `Ready`
   condition, `observedGeneration`, `phase`, and `reason`. A sandbox also
   reports `sandboxId`, `templateRevision`, and an informational
   `gatewayPhase`. A provisioned sandbox stays `Ready` while it's stopped,
   suspended, or completed, so sleeping and waking never changes GitOps health.
-  Error and unknown phases block.
+  Error and unknown phases block. Whether the agent works is a separate
+  condition, `Available`; see [Delivery signals](#delivery-signals).
 - **Failures are visible.** Resources report reasons such as
   `TemplateNotFound`, `PolicyInvalid`, `SecretNotFound`, `SecretsForbidden`,
   `WorkspaceConflict`, `WorkspaceUnavailable`, `NamespaceNotEnabled`, and
@@ -329,6 +354,55 @@ sequenceDiagram
   updates within seconds. It checks settled sandboxes every 2 minutes, writes
   status only when it changes, and reconciles at most 16 resources at a time.
   A flag turns `gatewayPhase` off for zero status writes from sleep and wake.
+
+### Delivery signals
+
+`Ready` means the gateway accepted the declared spec. It doesn't prove that
+the agent works: a process can start, crash, and restart, or run with a policy
+the gateway rejected. Argo CD and Flux need a signal that a delivery
+succeeded, the way a Deployment separates `Available` from rollout progress.
+
+Each `OpenShellSandbox` gets a second condition, `Available`, and GitOps health
+checks gate on it instead of `Ready`. The controller computes it from the
+gateway's `WatchSandbox` stream, which it already follows, so it adds no
+gateway calls and no polling for each sandbox. The design has three layers.
+
+1. **Stability, from signals the gateway reports today.** `Available` becomes
+   `True` when the sandbox is `READY`, `current_policy_version` matches the
+   policy the controller applied, every attached provider reports ready, and
+   `restart_count` doesn't increase for `spec.minReadySeconds`, 30 seconds by
+   default. A restart, a rejected policy, or a provider that isn't ready sets
+   it to `False` with a reason such as `CrashLooping`, `PolicyNotLoaded`, or
+   `ProviderNotReady`. The controller keeps one timer for each sandbox inside
+   its window and none after.
+2. **An agent readiness probe.** A template can declare a probe, an `exec`
+   command or an HTTP request to a port in the sandbox, with a period and a
+   failure threshold. The supervisor runs it inside the sandbox, where it
+   already runs processes and controls the network, and reports only changes
+   over its existing gateway session. The gateway records the result as a
+   sandbox condition, `AgentReady`, and the controller includes it in
+   `Available`. This is the only layer that tests the agent rather than its
+   process, and the agent's owner decides what working means. Because the
+   probe runs at the edge and only changes travel, the cost doesn't grow with
+   the probe rate.
+3. **Rollout status on the template.** `OpenShellSandboxTemplate` status
+   reports, for its current revision, how many sandboxes run it and how many
+   are `Available`, so a GitOps tool can gate a template change on the
+   sandboxes that use it. A check that needs a real request, such as a test
+   prompt, belongs in a delivery hook that runs once per application, for
+   example an Argo CD PostSync Job or a Flux post-deployment test that calls
+   `openshell sandbox exec`.
+
+A stopped or suspended sandbox reports `Available=True` with reason `Stopped`
+or `Suspended`, and a completed sandbox reports reason `Completed`, so sleep
+and wake don't change application health. The health checks read `Available`
+only when `observedGeneration` matches the resource's generation. In Argo CD,
+that's a Lua health check; in Flux 2.5 and later, a CEL expression in
+`healthCheckExprs`.
+
+Layers 1 and 3 are controller changes and belong in the first release.
+Layer 2 needs a template field, a supervisor change, and a gateway condition,
+so it follows as its own change.
 
 ### Secrets
 
@@ -402,7 +476,8 @@ implementation, with tests and docs, is on
    workspace and that unmanaged workspaces are unaffected.
 2. **Controller crate.** Add `crates/openshell-k8s-controller` with the three
    resources, the recovery journal, namespace opt-in, Secret handling, status
-   streams, leader election, and credential reload. Unit-test reconciliation
+   streams, the `Available` condition and template rollout status, leader
+   election, and credential reload. Unit-test reconciliation
    against a mock gateway, including lost responses, restarts, rejected
    immutable edits, and deletion.
 3. **Packaging.** Add the controller image, the
@@ -416,6 +491,11 @@ implementation, with tests and docs, is on
    sandbox's workload pod can't open connections directly, that deleting a
    namespace finishes and removes its gateway objects, and that Argo CD
    reports sync, health, self-heal, and prune correctly.
+
+Two follow-ups extend the resources after the first release: the agent
+readiness probe from [Delivery signals](#delivery-signals), and template
+startup tuning for warm pools, with the revision rules in
+[Resources](#resources).
 
 The API starts at `v1alpha1`, so field changes before `v1beta1` don't need
 conversion webhooks. Graduating to `v1beta1` needs a load test that confirms
@@ -454,7 +534,7 @@ the etcd and gateway projections under [Risks](#risks).
 
 ### An aggregated API server in the gateway
 
-Proposed in https://github.com/ai-openshell/openshell/issues/5062. It stores
+Proposed in <https://github.com/ai-openshell/openshell/issues/5062>. It stores
 nothing in etcd and has one source of truth. But a cluster can register only
 one server for each API group and version, so it can't serve several gateways.
 If the gateway is down, discovery and namespace deletion stall, and watch,
@@ -494,9 +574,14 @@ resources.
 - **metrics-server** serves `PodMetrics` through API aggregation next to Pods
   that etcd stores. It's the model for a later read-only runtime view, and
   shows why intent and live state are better split across two APIs.
-- **Argo CD and Flux health checks** read `Ready` conditions and
+- **Argo CD and Flux health checks** read conditions and
   `observedGeneration`. Designing status around them makes sync, health,
-  self-heal, and prune work without custom health scripts.
+  self-heal, and prune work with a short health check.
+- **Deployment's `Available` condition and `minReadySeconds`** separate a
+  rollout that's progressing from one whose Pods stayed ready long enough to
+  count. `Available` on a sandbox follows the same split, and the readiness
+  probe follows Pod readiness probes, run next to the workload instead of by a
+  central poller.
 - **[RFC 0024](../0024-workspace-secrets/README.md)** introduces workspace
   secrets for shared refresh material. This RFC leaves shared refresh material
   to it.
@@ -517,8 +602,8 @@ resources.
 - Should template references across namespaces follow, so platform teams can
   publish shared templates from a namespace they control? Only templates from
   listed namespaces would be allowed to set placement.
-- Which signal, beyond the `Ready` condition, should gate successful delivery
-  in Argo CD and Flux? `Ready` describes the declaration, and a running
-  process isn't proof that the agent works.
+- For the agent readiness probe, are `exec` and HTTP enough, or do agents need
+  a probe that sends a test request through a provider? Should a probe failure
+  restart the sandbox, the way a liveness probe would, or only report it?
 - Should a sandbox set with a replica count follow for interchangeable
   workers, and how would a new template revision reach existing members?
