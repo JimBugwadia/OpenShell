@@ -343,7 +343,7 @@ sequenceDiagram
   `gatewayPhase`. A provisioned sandbox stays `Ready` while it's stopped,
   suspended, or completed, so sleeping and waking never changes GitOps health.
   Error and unknown phases block. Whether the agent works is a separate
-  condition, `Available`; see [Delivery signals](#delivery-signals).
+  condition, `Available`; see [Sandbox availability](#sandbox-availability).
 - **Failures are visible.** Resources report reasons such as
   `TemplateNotFound`, `PolicyInvalid`, `SecretNotFound`, `SecretsForbidden`,
   `WorkspaceConflict`, `WorkspaceUnavailable`, `NamespaceNotEnabled`, and
@@ -355,54 +355,43 @@ sequenceDiagram
   status only when it changes, and reconciles at most 16 resources at a time.
   A flag turns `gatewayPhase` off for zero status writes from sleep and wake.
 
-### Delivery signals
+### Sandbox availability
 
-`Ready` means the gateway accepted the declared spec. It doesn't prove that
-the agent works: a process can start, crash, and restart, or run with a policy
-the gateway rejected. Argo CD and Flux need a signal that a delivery
-succeeded, the way a Deployment separates `Available` from rollout progress.
+`Ready` means the gateway accepted the declared spec. It doesn't show that the
+agent stays up: a process can start, crash, and restart, or run without the
+policy or credentials it needs. Each `OpenShellSandbox` therefore has a second
+condition, `Available`, the way a Deployment separates `Available` from
+rollout progress. GitOps health checks read `Available` instead of `Ready`.
 
-Each `OpenShellSandbox` gets a second condition, `Available`, and GitOps health
-checks gate on it instead of `Ready`. The controller computes it from the
-gateway's `WatchSandbox` stream, which it already follows, so it adds no
-gateway calls and no polling for each sandbox. The design has three layers.
+The controller computes `Available` from the gateway's `WatchSandbox` stream,
+which it already follows, so it adds no gateway calls and no polling for each
+sandbox. `Available` is `True` when all of these hold:
 
-1. **Stability, from signals the gateway reports today.** `Available` becomes
-   `True` when the sandbox is `READY`, `current_policy_version` matches the
-   policy the controller applied, every attached provider reports ready, and
-   `restart_count` doesn't increase for `spec.minReadySeconds`, 30 seconds by
-   default. A restart, a rejected policy, or a provider that isn't ready sets
-   it to `False` with a reason such as `CrashLooping`, `PolicyNotLoaded`, or
-   `ProviderNotReady`. The controller keeps one timer for each sandbox inside
-   its window and none after.
-2. **An agent readiness probe.** A template can declare a probe, an `exec`
-   command or an HTTP request to a port in the sandbox, with a period and a
-   failure threshold. The supervisor runs it inside the sandbox, where it
-   already runs processes and controls the network, and reports only changes
-   over its existing gateway session. The gateway records the result as a
-   sandbox condition, `AgentReady`, and the controller includes it in
-   `Available`. This is the only layer that tests the agent rather than its
-   process, and the agent's owner decides what working means. Because the
-   probe runs at the edge and only changes travel, the cost doesn't grow with
-   the probe rate.
-3. **Rollout status on the template.** `OpenShellSandboxTemplate` status
-   reports, for its current revision, how many sandboxes run it and how many
-   are `Available`, so a GitOps tool can gate a template change on the
-   sandboxes that use it. A check that needs a real request, such as a test
-   prompt, belongs in a delivery hook that runs once per application, for
-   example an Argo CD PostSync Job or a Flux post-deployment test that calls
-   `openshell sandbox exec`.
+- The sandbox is `READY`.
+- `current_policy_version` matches the policy the controller applied.
+- Every attached provider reports ready.
+- Every endpoint in `endpoint_statuses`, which the gateway checks passively
+  for tool servers such as MCP over HTTP, last succeeded.
+- `restart_count` hasn't increased for `spec.minReadySeconds`, 30 seconds by
+  default.
 
+Otherwise it's `False` with a reason such as `CrashLooping`,
+`PolicyNotLoaded`, `ProviderNotReady`, or `EndpointUnreachable`. The
+controller keeps one timer for each sandbox inside its window and none after.
 A stopped or suspended sandbox reports `Available=True` with reason `Stopped`
 or `Suspended`, and a completed sandbox reports reason `Completed`, so sleep
-and wake don't change application health. The health checks read `Available`
-only when `observedGeneration` matches the resource's generation. In Argo CD,
-that's a Lua health check; in Flux 2.5 and later, a CEL expression in
-`healthCheckExprs`.
+and wake don't change application health.
 
-Layers 1 and 3 are controller changes and belong in the first release.
-Layer 2 needs a template field, a supervisor change, and a gateway condition,
-so it follows as its own change.
+`OpenShellSandboxTemplate` status reports, for its current revision, how many
+sandboxes run it and how many are `Available`, so a GitOps tool can gate a
+template change on the sandboxes that use it.
+
+Health checks read `Available` only when `observedGeneration` matches the
+resource's generation. In Argo CD, that's a Lua health check; in Flux 2.5 and
+later, a CEL expression in `healthCheckExprs`. A check that needs a real
+request, such as a test prompt, belongs in a hook that runs once per
+application, for example an Argo CD PostSync Job or a Flux post-deployment
+test that calls `openshell sandbox exec`.
 
 ### Secrets
 
@@ -492,10 +481,8 @@ implementation, with tests and docs, is on
    namespace finishes and removes its gateway objects, and that Argo CD
    reports sync, health, self-heal, and prune correctly.
 
-Two follow-ups extend the resources after the first release: the agent
-readiness probe from [Delivery signals](#delivery-signals), and template
-startup tuning for warm pools, with the revision rules in
-[Resources](#resources).
+Template startup tuning for warm pools follows the first release, with the
+revision rules in [Resources](#resources).
 
 The API starts at `v1alpha1`, so field changes before `v1beta1` don't need
 conversion webhooks. Graduating to `v1beta1` needs a load test that confirms
@@ -579,9 +566,7 @@ resources.
   self-heal, and prune work with a short health check.
 - **Deployment's `Available` condition and `minReadySeconds`** separate a
   rollout that's progressing from one whose Pods stayed ready long enough to
-  count. `Available` on a sandbox follows the same split, and the readiness
-  probe follows Pod readiness probes, run next to the workload instead of by a
-  central poller.
+  count. `Available` on a sandbox follows the same split.
 - **[RFC 0024](../0024-workspace-secrets/README.md)** introduces workspace
   secrets for shared refresh material. This RFC leaves shared refresh material
   to it.
@@ -602,8 +587,9 @@ resources.
 - Should template references across namespaces follow, so platform teams can
   publish shared templates from a namespace they control? Only templates from
   listed namespaces would be allowed to set placement.
-- For the agent readiness probe, are `exec` and HTTP enough, or do agents need
-  a probe that sends a test request through a provider? Should a probe failure
-  restart the sandbox, the way a liveness probe would, or only report it?
+- Do agents need a readiness probe that the supervisor runs inside the
+  sandbox, beyond stability, endpoint status, and delivery hooks? It would
+  test the agent rather than its process, but needs a template field,
+  supervisor support, and a gateway condition.
 - Should a sandbox set with a replica count follow for interchangeable
   workers, and how would a new template revision reach existing members?
