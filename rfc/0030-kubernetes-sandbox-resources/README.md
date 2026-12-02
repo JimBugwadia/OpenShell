@@ -9,6 +9,7 @@ links:
   - https://github.com/ai-openshell/openshell/issues/5847
   - https://github.com/ai-openshell/openshell/issues/3362
   - https://github.com/ai-openshell/openshell/pull/5518
+  - https://github.com/ai-openshell/openshell/pull/6149
 ---
 
 # RFC 0030 - Kubernetes Resources for Sandboxes, Templates, and Providers
