@@ -356,13 +356,13 @@ spec:
     name: demo-agent
 YAML
 run kubectl wait --for=condition=Ready osprov/github ossbxt/demo-agent -n "${NAMESPACE}" --timeout=120s
-run kubectl wait --for=condition=Ready ossbx/support-agent -n "${NAMESPACE}" --timeout=400s
+run kubectl wait --for=condition=Available ossbx/support-agent -n "${NAMESPACE}" --timeout=400s
 run kubectl get osprov,ossbxt,ossbx -n "${NAMESPACE}"
 NAME="$(kubectl get ossbx support-agent -n "${NAMESPACE}" -o jsonpath='{.status.sandboxName}')"
 run kubectl get pods -n openshell
 output="$(os sandbox exec "${NAME}" --workspace "${NAMESPACE}" --no-tty -- echo "hello from ${NAME}")"
 [ "${output}" = "hello from ${NAME}" ] || fail "sandbox exec returned: ${output}"
-pass "sandbox ${NAME} is Ready without a provider, runs as pods in namespace openshell, and runs commands"
+pass "sandbox ${NAME} is Available without a provider, runs as pods in namespace openshell, and runs commands"
 
 # As the team runbook does: attach the provider to the running sandbox.
 run kubectl -n "${NAMESPACE}" patch ossbx support-agent --type=merge -p '{"spec":{"providers":["github"]}}'
@@ -376,7 +376,7 @@ run kubectl -n "${NAMESPACE}" patch ossbx support-agent --type=merge -p '{"spec"
 run kubectl wait --for=jsonpath='{.status.gatewayPhase}'=Stopped ossbx/support-agent -n "${NAMESPACE}" --timeout=90s
 run kubectl -n "${NAMESPACE}" patch ossbx support-agent --type=merge -p '{"spec":{"stopped":false}}'
 run kubectl wait --for=jsonpath='{.status.gatewayPhase}'=Ready ossbx/support-agent -n "${NAMESPACE}" --timeout=90s
-run kubectl wait --for=condition=Ready ossbx/support-agent -n "${NAMESPACE}" --timeout=120s
+run kubectl wait --for=condition=Available ossbx/support-agent -n "${NAMESPACE}" --timeout=120s
 output="$(os sandbox exec "${NAME}" --workspace "${NAMESPACE}" --no-tty -- echo restarted)"
 [ "${output}" = "restarted" ] || fail "sandbox exec after restart returned: ${output}"
 pass "stopping and starting the sandbox through spec.stopped works"
@@ -408,7 +408,7 @@ run kubectl create namespace argocd
 run kubectl apply -n argocd --server-side --force-conflicts \
   -f "https://raw.githubusercontent.com/argoproj/argo-cd/${ARGOCD_VERSION}/manifests/install.yaml" >/dev/null
 # Argo CD reports a custom resource as Healthy unless it has a health check.
-# This one reads the Ready condition once the controller has seen the
+# This one reads the Available condition once the controller has seen the
 # current generation.
 cat >"${STATE}/argocd-health.yaml" <<'PATCH'
 data:
@@ -416,11 +416,12 @@ data:
     hs = { status = "Progressing", message = "Waiting for the controller" }
     if obj.status ~= nil and obj.status.observedGeneration == obj.metadata.generation then
       for _, condition in ipairs(obj.status.conditions or {}) do
-        if condition.type == "Ready" then
+        if condition.type == "Available" then
           hs.message = condition.message
           if condition.status == "True" then
             hs.status = "Healthy"
-          elseif obj.status.phase == "Blocked" then
+          elseif obj.status.phase == "Blocked" or condition.reason == "CrashLooping"
+              or condition.reason == "EndpointUnreachable" or condition.reason == "GatewayNotReady" then
             hs.status = "Degraded"
           end
         end
@@ -502,7 +503,7 @@ wait_app() {
   fail "Application agents is $(app), not $1"
 }
 wait_app Synced/Healthy
-pass "Argo CD synced two sandboxes, and it reports them Healthy once they're Ready"
+pass "Argo CD synced two sandboxes, and it reports them Healthy once they're Available"
 
 run kubectl patch ossbx argo-agent-a -n "${NAMESPACE}" --type=merge -p '{"spec":{"providers":[]}}'
 wait_app 'OutOfSync/*'

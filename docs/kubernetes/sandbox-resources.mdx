@@ -211,7 +211,7 @@ Apply it and wait for the sandbox:
 
 ```shell
 kubectl apply -f support-agent.yaml
-kubectl wait --for=condition=Ready ossbx/support-agent -n agents
+kubectl wait --for=condition=Available ossbx/support-agent -n agents
 kubectl get ossbx -n agents
 ```
 
@@ -241,6 +241,7 @@ its ID:
 | `providers` | The controller attaches added providers and detaches removed ones. |
 | `policy` | The controller applies the new policy. The gateway accepts changes to network and Cedar rules only. |
 | `stopped` | `true` stops the sandbox, and `false` starts it again. |
+| `minReadySeconds` | Seconds the agent must run without a restart before the sandbox is `Available`. Defaults to 30. |
 
 The other fields, such as `templateRef`, `workload`, and `command`, can't
 change. To run a different workload, create a new resource. When you change
@@ -250,8 +251,8 @@ sandboxes use it, and existing sandboxes keep the revision they started with.
 ## Status
 
 Each resource has a `Ready` condition, `observedGeneration`, `phase`, and
-`reason`. A sandbox also reports `sandboxName`, `sandboxId`,
-`templateRevision`, and `gatewayPhase`.
+`reason`. A sandbox also reports an `Available` condition, `sandboxName`,
+`sandboxId`, `templateRevision`, `gatewayPhase`, and `restartCount`.
 
 | Gateway phase | `phase` | `reason` |
 |---|---|---|
@@ -260,11 +261,41 @@ Each resource has a `Ready` condition, `observedGeneration`, `phase`, and
 | Starting, Stopping, Stopped, Suspending, Suspended, or Completed | `Ready` | `Provisioned` |
 | Error or Unknown | `Blocked` | `GatewayNotReady` |
 
-A stopped sandbox stays `Ready`, so stopping and starting it doesn't change
-its health in Argo CD or Flux. `gatewayPhase` shows the gateway's phase. While
+A stopped sandbox stays `Ready` and `Available`, so stopping and starting it
+doesn't change its health in Argo CD or Flux. `gatewayPhase` shows the gateway's phase. While
 a sandbox changes state, the controller follows the gateway's status stream,
 so `gatewayPhase` updates within seconds. It checks other sandboxes every 2
 minutes; set `settledObservationSeconds` in the chart to change that.
+
+`Ready` means the gateway accepted the spec. `Available` means the agent runs.
+It's `True` when all of these hold:
+
+- The gateway reports the sandbox phase as Ready.
+- The sandbox loaded the policy the controller last applied.
+- No tool server endpoint, such as MCP over HTTP, reports a failed last
+  exchange.
+- The agent hasn't restarted for `minReadySeconds`.
+
+| `Available` reason | Status | Meaning |
+|---|---|---|
+| `Running` | `True` | The agent runs with its policy. |
+| `Stopped`, `Suspended`, or `Completed` | `True` | The sandbox isn't running by design. |
+| `Starting` | `False` | The sandbox is provisioning or starting. |
+| `CrashLooping` | `False` | The agent restarted within `minReadySeconds`. |
+| `PolicyNotLoaded` | `False` | The sandbox hasn't loaded the latest policy. |
+| `EndpointUnreachable` | `False` | The last exchange with a tool server endpoint failed. |
+| `GatewayNotReady` | `False` | The gateway reports an error or unknown phase. |
+| `NotProvisioned` | `False` | The gateway refused the sandbox. |
+
+Health checks in Argo CD or Flux should read `Available` once
+`observedGeneration` matches the resource's generation. The
+[walkthrough](https://github.com/ai-openshell/openshell/tree/main/examples/kubernetes-sandbox-crd)
+has an Argo CD health check.
+
+An `OpenShellSandboxTemplate` reports `updatedSandboxes`, the sandboxes that
+run its current revision, and `availableSandboxes`, those of them that are
+`Available`. Compare them to see when a template change has rolled out to new
+sandboxes.
 
 Common blocking reasons:
 

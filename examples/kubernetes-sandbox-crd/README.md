@@ -285,7 +285,7 @@ spec:
     name: demo-agent
 EOF
 kubectl -n agents wait --for=condition=Ready ossbxt/demo-agent --timeout=120s
-kubectl -n agents wait --for=condition=Ready ossbx/support-agent --timeout=400s
+kubectl -n agents wait --for=condition=Available ossbx/support-agent --timeout=400s
 kubectl -n agents get ossbxt,ossbx
 ```
 
@@ -396,11 +396,12 @@ data:
     hs = { status = "Progressing", message = "Waiting for the controller" }
     if obj.status ~= nil and obj.status.observedGeneration == obj.metadata.generation then
       for _, condition in ipairs(obj.status.conditions or {}) do
-        if condition.type == "Ready" then
+        if condition.type == "Available" then
           hs.message = condition.message
           if condition.status == "True" then
             hs.status = "Healthy"
-          elseif obj.status.phase == "Blocked" then
+          elseif obj.status.phase == "Blocked" or condition.reason == "CrashLooping"
+              or condition.reason == "EndpointUnreachable" or condition.reason == "GatewayNotReady" then
             hs.status = "Degraded"
           end
         end
@@ -409,8 +410,10 @@ data:
     return hs
 ```
 
-A stopped sandbox stays `Ready`, so stopping and starting it never changes the
-Application's health.
+The check reads `Available`, which is `True` once the agent runs with its
+policy and hasn't restarted for `minReadySeconds`. A stopped sandbox stays
+`Available` with reason `Stopped`, so stopping and starting it never changes
+the Application's health.
 
 Then point an Application with destination namespace `agents` at the Git path
 or chart that holds your resources. This one syncs the sample template and
@@ -445,10 +448,10 @@ kubectl -n agents get ossbx argo-agent
 ```
 
 The Application shows `Synced` and `Healthy` once sandbox `argo-agent` is
-`Ready`. With `prune` and `selfHeal`:
+`Available`. With `prune` and `selfHeal`:
 
-- The Application is `Healthy` once every sandbox is `Ready`, and `Degraded`
-  while one is blocked.
+- The Application is `Healthy` once every sandbox is `Available`, and
+  `Degraded` while one is blocked or crash looping.
 - An edit made outside Git makes the Application `OutOfSync`, and Argo CD
   restores the declared spec.
 - Removing a sandbox from Git deletes it. Its finalizer holds the resource

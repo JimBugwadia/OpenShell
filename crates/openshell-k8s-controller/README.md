@@ -165,7 +165,8 @@ while operations are outstanding is unsupported.
   runtime: `Ready` means the gateway provisioned the sandbox, and it stays
   `Ready` with reason `Provisioned` while the sandbox is starting, stopped,
   suspended, or completed, so sleeping and waking never change GitOps health.
-  `gatewayPhase` shows the runtime phase. No application health is inferred. Raw gateway errors and workload
+  `gatewayPhase` shows the runtime phase, and the `Available` condition
+  reports whether the agent runs; see [Status](#status). Raw gateway errors and workload
   details are not copied into status or logs. `Progressing` includes
   automatic retries such as `CreateUncertain`, `DeleteUncertain`, and
   `ObservationUnavailable`; `Blocked` means the controller needs you to act.
@@ -193,7 +194,11 @@ labels it `openshell.ai/template-family=<name>`,
 `openshell.ai/template-generation=<generation>`, and
 `kubernetes.openshell.ai/uid=<resource UID>`. Status reports the published
 revision in `currentRevision`, and the `Ready` condition is `True` only for
-the current generation.
+the current generation. `updatedSandboxes` counts the sandboxes that
+reference the template and run `currentRevision`, and `availableSandboxes`
+counts those that are `Available`. A sandbox status write that changes its
+revision or availability reconciles its template, which lists the sandboxes in
+its namespace.
 
 - A sandbox resolves its template once, before its first submission, and pins
   the revision in its journal and in `status.templateRevision`. A sandbox
@@ -274,10 +279,17 @@ status:
       message: The gateway reports the sandbox phase as Ready.
       lastTransitionTime: "2026-11-13T18:04:12Z"
       observedGeneration: 1
+    - type: Available
+      status: "True"
+      reason: Running
+      message: The agent runs with its policy and has not restarted recently.
+      lastTransitionTime: "2026-11-13T18:04:12Z"
+      observedGeneration: 1
   sandboxName: os-fd229996bc63413e
   sandboxId: 3b0c6f9e-2f44-4d7a-9a51-6f1f1c2b8e10
   templateRevision: support-agent-r1
   gatewayPhase: Ready
+  restartCount: 0
   journal:
     binding:
       sourceUid: fd229996-bc63-413e-9dc0-cc5f05abe5bd
@@ -304,13 +316,36 @@ every status write. The condition is `True` when the phase is `Ready`,
 `False` otherwise. `lastTransitionTime` changes only when the condition status
 changes. The condition message is fixed text selected by the reason.
 
+The `Available` condition reports whether the agent runs. The controller sets
+it from each gateway observation, from the `GetSandbox` poll or the
+`WatchSandbox` stream it already uses, so it adds no gateway calls. It's
+`True` with reason `Running` when all of these hold:
+
+- The gateway phase is `Ready`.
+- `current_policy_version` is at least the version of the policy the
+  controller applied: the version `UpdateConfig` returned, recorded in
+  `status.applied.policyVersion`, or 1 for a policy sent at creation.
+- No entry in `endpoint_statuses` reports a failed last exchange. An endpoint
+  without an observed exchange doesn't count as failed.
+- `restart_count` hasn't increased for `spec.minReadySeconds` (default 30).
+  `status.restartCount` records the last count, and `status.lastRestartTime`
+  records when the controller saw it increase. The controller observes the
+  sandbox again when the window ends.
+
+Otherwise it's `False` with reason `CrashLooping`, `PolicyNotLoaded`,
+`EndpointUnreachable`, `Starting`, `GatewayNotReady`, or `NotProvisioned`.
+A stopped, suspended, or completed sandbox is `True` with reason `Stopped`,
+`Suspended`, or `Completed`. The gateway reports provider readiness only
+through `GetSandboxProviderStatus`, so `Available` doesn't check it.
+
 `kubectl get openshellsandboxes` (short name `ossbx`) shows the Phase, Reason,
-Gateway Phase, and Age columns. `gatewayPhase` is informational and never
-affects health; start the controller with `--report-gateway-phase false` to
-omit it, so a sandbox sleeping and waking causes no status writes. To wait for readiness, run:
+Available, Gateway Phase, and Age columns. `gatewayPhase` is informational;
+start the controller with `--report-gateway-phase false` to omit it. The
+`Available` condition still changes when a sandbox stops or starts. To wait for
+the agent, run:
 
 ```shell
-kubectl wait --for=condition=Ready openshellsandbox/support-agent -n agents
+kubectl wait --for=condition=Available openshellsandbox/support-agent -n agents
 ```
 
 ## Workspace managers
