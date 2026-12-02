@@ -1,7 +1,7 @@
 ---
 authors:
   - "@JimBugwadia"
-state: draft
+state: review
 links:
   - https://github.com/ai-openshell/openshell/issues/6073
   - https://github.com/ai-openshell/openshell/issues/5062
