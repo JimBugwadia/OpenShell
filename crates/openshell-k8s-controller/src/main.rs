@@ -29,10 +29,10 @@ use kube_runtime::{
     watcher,
 };
 use openshell_k8s_controller::{
-    ACTIVE_OBSERVATION_SECONDS, Binding, FINALIZER, Gateway, GatewayError, Missing,
-    OpenShellSandbox, Outcome, Persistence, PersistenceError, RemoteSandbox, RestartPolicy,
-    SETTLED_OBSERVATION_SECONDS, SandboxInputs, SandboxSpec, SandboxStatus, ServiceAuthorization,
-    Update, advance, crd_manifest, in_transition,
+    ACTIVE_OBSERVATION_SECONDS, AVAILABLE_CONDITION, Binding, FINALIZER, Gateway, GatewayError,
+    Missing, OpenShellSandbox, Outcome, Persistence, PersistenceError, RemoteSandbox,
+    RestartPolicy, SETTLED_OBSERVATION_SECONDS, SandboxInputs, SandboxSpec, SandboxStatus,
+    ServiceAuthorization, Update, advance, availability, crd_manifest, in_transition,
     leader::{Election, LeaseLost},
     namespaces::{Enabled, Labeled, Namespaces, Problem, WORKSPACE_LABEL, assign},
     next_observation, pending_updates,
@@ -43,7 +43,7 @@ use openshell_k8s_controller::{
     sync_conditions,
     template::{
         FAMILY_LABEL, GENERATION_LABEL, OpenShellSandboxTemplate, Revision, SOURCE_UID_LABEL,
-        TemplateGateway, apply_publish, revision_name,
+        TemplateGateway, apply_publish, revision_name, rollout,
     },
 };
 use openshell_sdk::{
@@ -96,8 +96,8 @@ struct Args {
     /// when the controller starts with many existing resources.
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..))]
     max_concurrent_reconciles: u16,
-    /// Report the gateway's runtime phase in status. It never affects health;
-    /// set to false to avoid a status write each time a sandbox sleeps or wakes.
+    /// Report the gateway's runtime phase in `status.gatewayPhase`. The
+    /// `Available` condition is reported either way.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     report_gateway_phase: bool,
     /// Seconds between checks of a sandbox that isn't changing. Kubernetes
@@ -326,10 +326,21 @@ fn missing_provider(status: &tonic::Status) -> bool {
         && status.message().ends_with("' not found")
 }
 
+/// Endpoint results that mean the last exchange failed. No observed exchange
+/// isn't a failure: an idle agent stays available.
+const FAILED_ENDPOINT_RESULTS: [proto::EndpointResult; 5] = [
+    proto::EndpointResult::PolicyDenied,
+    proto::EndpointResult::CredentialUnavailable,
+    proto::EndpointResult::TlsFailed,
+    proto::EndpointResult::TransportFailed,
+    proto::EndpointResult::UpstreamRejected,
+];
+
 fn remote(sandbox: openshell_sdk::raw::Sandbox) -> Result<RemoteSandbox, GatewayError> {
     let meta = sandbox.metadata.ok_or(GatewayError::Uncertain)?;
     let phase = sandbox
         .status
+        .as_ref()
         .and_then(|s| SandboxPhase::try_from(s.phase).ok())
         .map_or_else(
             || "Unknown".to_owned(),
@@ -346,10 +357,22 @@ fn remote(sandbox: openshell_sdk::raw::Sandbox) -> Result<RemoteSandbox, Gateway
                 )
             },
         );
+    let status = sandbox.status.unwrap_or_default();
+    let unreachable_endpoints = status
+        .endpoint_statuses
+        .iter()
+        .filter(|endpoint| {
+            proto::EndpointResult::try_from(endpoint.last_result)
+                .is_ok_and(|result| FAILED_ENDPOINT_RESULTS.contains(&result))
+        })
+        .count();
     Ok(RemoteSandbox {
         id: meta.id,
         name: meta.name,
         phase,
+        policy_version: status.current_policy_version,
+        restart_count: status.restart_count,
+        unreachable_endpoints: u32::try_from(unreachable_endpoints).unwrap_or(u32::MAX),
     })
 }
 
@@ -446,7 +469,7 @@ impl Gateway for RpcGateway {
         binding: &Binding,
         update: &Update,
         spec: &SandboxSpec,
-    ) -> Result<(), GatewayError> {
+    ) -> Result<Option<u32>, GatewayError> {
         let scope = Some(proto::workspace_selector(&binding.workspace));
         let sandbox = binding.sandbox_name.clone();
         let mut grpc = self.grpc();
@@ -460,7 +483,7 @@ impl Gateway for RpcGateway {
                         ..Default::default()
                     })
                     .await
-                    .map(drop),
+                    .map(|_| None),
                 Update::Detach(provider) => grpc
                     .detach_sandbox_provider(proto::DetachSandboxProviderRequest {
                         workspace_scope: scope,
@@ -469,7 +492,7 @@ impl Gateway for RpcGateway {
                         ..Default::default()
                     })
                     .await
-                    .map(drop),
+                    .map(|_| None),
                 Update::Policy => {
                     // `SandboxSpec::refusal` blocks an invalid policy first.
                     let policy = spec.inputs.policy.as_ref().and_then(|policy| {
@@ -482,7 +505,7 @@ impl Gateway for RpcGateway {
                         ..Default::default()
                     })
                     .await
-                    .map(drop)
+                    .map(|response| Some(response.into_inner().version))
                 }
                 Update::Stop => grpc
                     .stop_sandbox(proto::StopSandboxRequest {
@@ -491,7 +514,7 @@ impl Gateway for RpcGateway {
                         ..Default::default()
                     })
                     .await
-                    .map(drop),
+                    .map(|_| None),
                 Update::Start => grpc
                     .start_sandbox(proto::StartSandboxRequest {
                         workspace_scope: scope,
@@ -499,11 +522,11 @@ impl Gateway for RpcGateway {
                         ..Default::default()
                     })
                     .await
-                    .map(drop),
+                    .map(|_| None),
             }
         };
         match tokio::time::timeout(CALL_TIMEOUT, call).await {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(version)) => Ok(version),
             // Repeating an attach or detach that already happened is success.
             Ok(Err(status))
                 if matches!(
@@ -512,7 +535,7 @@ impl Gateway for RpcGateway {
                         | (Update::Detach(_), tonic::Code::NotFound)
                 ) =>
             {
-                Ok(())
+                Ok(None)
             }
             Ok(Err(status)) if missing_provider(&status) => {
                 Err(GatewayError::Missing(Missing::Provider))
@@ -968,6 +991,9 @@ struct Context {
     settled_observation: i64,
     /// Gateway status streams; `None` disables them, and polling remains.
     watches: Option<Arc<StatusWatches>>,
+    /// Reconciles a template when a sandbox that uses it changes its
+    /// revision or availability, so the rollout counts stay current.
+    rollouts: Option<Trigger<OpenShellSandboxTemplate>>,
 }
 
 /// Delay before checking again a resource whose namespace can't be applied.
@@ -1008,14 +1034,24 @@ impl Context {
         }
     }
 
-    fn watch_status(&self, name: &str, namespace: &str, status: &SandboxStatus) {
+    fn watch_status(&self, name: &str, namespace: &str, status: &SandboxStatus, min_ready: i64) {
         if let Some(watches) = &self.watches {
-            watches.watch(
-                name,
-                namespace,
-                &status.journal.binding,
-                status.gateway_phase.clone(),
-            );
+            watches.watch(name, namespace, status, min_ready);
+        }
+    }
+
+    fn persistence(
+        &self,
+        api: Api<OpenShellSandbox>,
+        object: &OpenShellSandbox,
+        now: i64,
+    ) -> KubePersistence {
+        KubePersistence {
+            api,
+            object: Mutex::new(object.clone()),
+            now,
+            report_gateway_phase: self.report_gateway_phase,
+            rollouts: self.rollouts.clone(),
         }
     }
 }
@@ -1026,7 +1062,8 @@ const MAX_STATUS_WATCHES: usize = 256;
 /// Longest time one status stream stays open.
 const STATUS_WATCH_LIMIT: Duration = Duration::from_mins(10);
 
-/// Reconciles a sandbox as soon as the gateway reports a new phase for it.
+/// Reconciles a sandbox as soon as the gateway reports a new phase or a
+/// change to its availability.
 ///
 /// A stream is open only while a sandbox changes state, so a settled fleet
 /// holds none. Polling remains the fallback for lost or refused streams.
@@ -1038,15 +1075,18 @@ struct StatusWatches {
 }
 
 impl StatusWatches {
-    /// Opens a stream for the sandbox unless one is already open. `recorded`
-    /// is the gateway phase in status; any other phase triggers a reconcile.
+    /// Opens a stream for the sandbox unless one is already open. A phase or
+    /// `Available` reason other than the ones in `recorded` triggers a
+    /// reconcile.
     fn watch(
         self: &Arc<Self>,
         name: &str,
         namespace: &str,
-        binding: &Binding,
-        recorded: Option<String>,
+        recorded: &SandboxStatus,
+        min_ready: i64,
     ) {
+        let binding = &recorded.journal.binding;
+        let recorded = recorded.clone();
         let key = format!("{namespace}/{name}");
         {
             let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1064,10 +1104,12 @@ impl StatusWatches {
             ..Default::default()
         };
         tokio::spawn(async move {
-            let changed =
-                tokio::time::timeout(STATUS_WATCH_LIMIT, watches.phase_changed(request, recorded))
-                    .await
-                    .unwrap_or(false);
+            let changed = tokio::time::timeout(
+                STATUS_WATCH_LIMIT,
+                watches.changed(request, recorded, min_ready),
+            )
+            .await
+            .unwrap_or(false);
             // Close before the reconcile, so it can open a new stream.
             watches
                 .open
@@ -1080,23 +1122,38 @@ impl StatusWatches {
         });
     }
 
-    /// Waits for the gateway to report a phase other than `recorded`. Returns
-    /// false when the stream fails or ends first; polling then takes over.
-    async fn phase_changed(
+    /// Waits for the gateway to report a phase or `Available` reason other
+    /// than the ones in `recorded`. Returns false when the stream fails or
+    /// ends first; polling then takes over.
+    async fn changed(
         &self,
         request: proto::WatchSandboxRequest,
-        recorded: Option<String>,
+        recorded: SandboxStatus,
+        min_ready: i64,
     ) -> bool {
         let Ok(response) = self.gateway.grpc().watch_sandbox(request).await else {
             return false;
         };
+        let reason = recorded
+            .conditions
+            .iter()
+            .find(|c| c.type_ == AVAILABLE_CONDITION)
+            .map(|c| c.reason.clone());
         let mut stream = response.into_inner();
         while let Some(Ok(event)) = stream.next().await {
             if let Some(proto::sandbox_stream_event::Payload::Sandbox(sandbox)) = event.payload
                 && let Ok(remote) = remote(sandbox)
-                && recorded.as_deref() != Some(remote.phase.as_str())
+                && let Ok(now) = unix_now()
             {
-                return true;
+                if recorded.gateway_phase.as_deref() != Some(remote.phase.as_str()) {
+                    return true;
+                }
+                let mut observed = recorded.clone();
+                observed.observe_restarts(remote.restart_count, now);
+                let (_, observed_reason) = availability(&remote, &observed, now, min_ready);
+                if reason.as_deref() != Some(observed_reason) {
+                    return true;
+                }
             }
         }
         false
@@ -1109,6 +1166,17 @@ struct KubePersistence {
     /// Reconcile time used for condition transitions.
     now: i64,
     report_gateway_phase: bool,
+    rollouts: Option<Trigger<OpenShellSandboxTemplate>>,
+}
+
+/// What a template's rollout counts depend on.
+fn rollout_key(sandbox: &OpenShellSandbox) -> (Option<String>, bool, bool) {
+    let status = sandbox.status.as_ref();
+    (
+        status.and_then(|status| status.template_revision.clone()),
+        status.is_some_and(SandboxStatus::is_available),
+        sandbox.metadata.deletion_timestamp.is_some(),
+    )
 }
 
 #[async_trait]
@@ -1124,6 +1192,7 @@ impl Persistence for KubePersistence {
         if current.status.as_ref() == Some(&status) {
             return Ok(());
         }
+        let before = rollout_key(&current);
         *current = self
             .api
             .patch_status(
@@ -1136,6 +1205,15 @@ impl Persistence for KubePersistence {
             )
             .await
             .map_err(|_| PersistenceError)?;
+        if let (Some(rollouts), Some(reference)) = (&self.rollouts, &current.spec.template_ref)
+            && rollout_key(&current) != before
+        {
+            let namespace = reference
+                .namespace
+                .clone()
+                .unwrap_or_else(|| current.namespace().unwrap_or_default());
+            let _ = rollouts.unbounded_send(ObjectRef::new(&reference.name).within(&namespace));
+        }
         Ok(())
     }
 }
@@ -1174,12 +1252,7 @@ async fn reconcile(object: Arc<OpenShellSandbox>, context: Arc<Context>) -> Resu
                         let mut status = status.clone();
                         status.phase = "Blocked".into();
                         status.reason = reason.into();
-                        let store = KubePersistence {
-                            api: api.clone(),
-                            object: Mutex::new((*object).clone()),
-                            now: unix_now()?,
-                            report_gateway_phase: context.report_gateway_phase,
-                        };
+                        let store = context.persistence(api.clone(), &object, unix_now()?);
                         store.save(&status).await?;
                     }
                 }
@@ -1240,12 +1313,7 @@ async fn reconcile(object: Arc<OpenShellSandbox>, context: Arc<Context>) -> Resu
         .status
         .clone()
         .unwrap_or_else(|| SandboxStatus::new(binding.clone(), generation));
-    let store = KubePersistence {
-        api: api.clone(),
-        object: Mutex::new((*object).clone()),
-        now,
-        report_gateway_phase: context.report_gateway_phase,
-    };
+    let store = context.persistence(api.clone(), &object, now);
     let mut expected = binding;
     expected.create_started_at = status.journal.binding.create_started_at;
     // Policy and providers can change after creation; the journal keeps the
@@ -1299,7 +1367,16 @@ async fn reconcile(object: Arc<OpenShellSandbox>, context: Arc<Context>) -> Resu
         applied.refused = None;
     }
     store.save(&status).await?;
-    if advance(&mut status, deleting, now, context.gateway.as_ref(), &store).await?
+    let min_ready = object.spec.min_ready_seconds();
+    if advance(
+        &mut status,
+        deleting,
+        now,
+        min_ready,
+        context.gateway.as_ref(),
+        &store,
+    )
+    .await?
         == Outcome::Finalize
     {
         let current = store.object.lock().await;
@@ -1330,7 +1407,7 @@ async fn reconcile(object: Arc<OpenShellSandbox>, context: Arc<Context>) -> Resu
         // Follow the gateway while the sandbox changes state, so status
         // catches up as soon as the change completes.
         if updated || in_transition(&status) {
-            context.watch_status(&name, &namespace, &status);
+            context.watch_status(&name, &namespace, &status, min_ready);
         }
         if updated {
             return Ok(Action::requeue(Duration::from_secs(
@@ -1338,7 +1415,13 @@ async fn reconcile(object: Arc<OpenShellSandbox>, context: Arc<Context>) -> Resu
             )));
         }
     }
-    let delay = next_observation(&status, now, deleting, context.settled_observation);
+    let mut delay = next_observation(&status, now, deleting, context.settled_observation);
+    // Observe again when minReadySeconds ends, even if nothing else changes.
+    if let Some(remaining) = status.restart_window_remaining(now, min_ready)
+        && !deleting
+    {
+        delay = delay.min(remaining + 1);
+    }
     Ok(Action::requeue(Duration::from_secs(delay.unsigned_abs())))
 }
 
@@ -1365,10 +1448,13 @@ async fn apply_updates(
             .update(&status.journal.binding, update, spec)
             .await
         {
-            Ok(()) => match update {
+            Ok(version) => match update {
                 Update::Attach(name) => applied.providers.push(name.clone()),
                 Update::Detach(name) => applied.providers.retain(|p| p != name),
-                Update::Policy => applied.policy.clone_from(&spec.inputs.policy),
+                Update::Policy => {
+                    applied.policy.clone_from(&spec.inputs.policy);
+                    applied.policy_version = version.map(i64::from);
+                }
                 Update::Stop => applied.stopped = true,
                 Update::Start => applied.stopped = false,
             },
@@ -1499,7 +1585,7 @@ async fn reconcile_template(
             }
         }
     } else if status.ready_revision(generation).is_some() {
-        return Ok(Action::requeue(Duration::from_hours(1)));
+        Duration::from_hours(1)
     } else if let Some(revision) = revision_name(&name, generation) {
         let result = context
             .template_gateway
@@ -1521,6 +1607,17 @@ async fn reconcile_template(
     } else {
         status.report(generation, "Blocked", "NameTooLong", now);
         Duration::from_hours(1)
+    };
+    (status.updated_sandboxes, status.available_sandboxes) = match status.ready_revision(generation)
+    {
+        Some(revision) if !deleting => {
+            let sandboxes = context
+                .api::<OpenShellSandbox>(&namespace)
+                .list(&ListParams::default())
+                .await?;
+            rollout(&name, revision, &sandboxes.items)
+        }
+        _ => (0, 0),
     };
     if object.status.as_ref() != Some(&status) {
         templates
@@ -2074,6 +2171,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (secret_trigger, secret_changes) = futures::channel::mpsc::unbounded();
     let (sandbox_trigger, sandbox_namespace_changes) = futures::channel::mpsc::unbounded();
     let (template_trigger, template_namespace_changes) = futures::channel::mpsc::unbounded();
+    let (rollout_trigger, rollout_changes) = futures::channel::mpsc::unbounded();
     let sync = Arc::new(NamespaceSync {
         client: client.clone(),
         gateway: gateway.clone(),
@@ -2112,6 +2210,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         report_gateway_phase: args.report_gateway_phase,
         settled_observation: i64::try_from(args.settled_observation_seconds)?,
         watches: Some(watches),
+        rollouts: Some(rollout_trigger),
     });
     let config = controller::Config::default().concurrency(args.max_concurrent_reconciles);
     let sandboxes = sandbox_controller
@@ -2123,6 +2222,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .for_each(|result| report("sandboxes", result));
     let templates = template_controller
         .reconcile_on(template_namespace_changes)
+        .reconcile_on(rollout_changes)
         .with_config(config.clone())
         .shutdown_on_signal()
         .run(reconcile_template, error_policy, Arc::clone(&context))
@@ -2234,6 +2334,7 @@ mod tests {
                 id: "receipt".into(),
                 name: binding.sandbox_name.clone(),
                 phase: "Ready".into(),
+                ..RemoteSandbox::default()
             })
         }
 
@@ -2320,6 +2421,7 @@ mod tests {
                 }),
                 inputs: SandboxInputs::default(),
                 stopped: false,
+                min_ready_seconds: None,
             },
         );
         object.metadata.uid = Some("fd229996-bc63-413e-9dc0-cc5f05abe5bd".into());
@@ -2342,6 +2444,18 @@ mod tests {
                 let method = request.method().clone();
                 let endpoint = request.uri().path().to_owned();
                 let is_template = endpoint.contains("/openshellsandboxtemplates/");
+                if method == http::Method::GET && endpoint.ends_with("/openshellsandboxes") {
+                    let sandbox = serde_json::to_value(&*object.lock().unwrap()).unwrap();
+                    return Ok(json_response(
+                        200,
+                        &json!({
+                            "apiVersion": "openshell.ai/v1alpha1",
+                            "kind": "OpenShellSandboxList",
+                            "metadata": {"resourceVersion": "1"},
+                            "items": [sandbox]
+                        }),
+                    ));
+                }
                 if method == http::Method::GET {
                     assert!(is_template, "only templates are read: {endpoint}");
                     let template = template.lock().unwrap();
@@ -2384,6 +2498,7 @@ mod tests {
             report_gateway_phase: true,
             settled_observation: SETTLED_OBSERVATION_SECONDS,
             watches: None,
+            rollouts: None,
         });
         Fixture {
             context,
@@ -2595,6 +2710,7 @@ mod tests {
             object: Mutex::new(object.lock().unwrap().clone()),
             now: 2,
             report_gateway_phase: true,
+            rollouts: None,
         };
         store.save(&status).await.unwrap();
         assert!(calls.lock().unwrap().is_empty());
@@ -2847,6 +2963,7 @@ mod tests {
             object: Mutex::new(object.lock().unwrap().clone()),
             now: 2,
             report_gateway_phase: false,
+            rollouts: None,
         };
         store.save(&status).await.unwrap();
         let saved = object.lock().unwrap().status.clone().unwrap();

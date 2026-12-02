@@ -7,10 +7,11 @@ use async_trait::async_trait;
 use openshell_k8s_controller::{
     Applied, Binding, ConditionStatus, Gateway, GatewayError, Missing, Outcome, Persistence,
     PersistenceError, RemoteSandbox, SandboxInputs, SandboxSpec, SandboxStatus, TemplateRef,
-    Update, advance, crd, pending_updates, sync_conditions,
+    Update, advance, availability, crd, pending_updates, sync_conditions, template::rollout,
 };
 
 const NOW: i64 = 10_000;
+const MIN_READY: i64 = 30;
 
 struct Store {
     durable: Mutex<SandboxStatus>,
@@ -101,6 +102,7 @@ fn remote(status: &SandboxStatus, phase: &str) -> RemoteSandbox {
         id: "gateway-id".into(),
         name: status.journal.binding.sandbox_name.clone(),
         phase: phase.into(),
+        ..RemoteSandbox::default()
     }
 }
 
@@ -130,13 +132,13 @@ async fn lost_create_response_restarts_from_durable_intent_and_replays() {
         .lock()
         .unwrap()
         .extend([Err(GatewayError::Uncertain), Ok(accepted.clone())]);
-    advance(&mut status, false, NOW, &gateway, &store)
+    advance(&mut status, false, NOW, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert_eq!(status.reason, "CreateUncertain");
     // Discard all volatile controller state, as on restart.
     let mut restarted = store.durable.lock().unwrap().clone();
-    advance(&mut restarted, false, NOW + 30, &gateway, &store)
+    advance(&mut restarted, false, NOW + 30, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert_eq!(restarted.sandbox_id.as_deref(), Some("gateway-id"));
@@ -146,7 +148,7 @@ async fn lost_create_response_restarts_from_durable_intent_and_replays() {
         assert_eq!(ids[0], ids[1]);
     }
     *gateway.current.lock().unwrap() = Some(accepted);
-    advance(&mut restarted, false, NOW + 60, &gateway, &store)
+    advance(&mut restarted, false, NOW + 60, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert_eq!(restarted.phase, "Ready");
@@ -161,7 +163,7 @@ async fn failed_durable_intent_prevents_submission() {
     };
     let gateway = mock(&store);
     assert!(
-        advance(&mut status, false, NOW, &gateway, &store)
+        advance(&mut status, false, NOW, MIN_READY, &gateway, &store)
             .await
             .is_err()
     );
@@ -182,31 +184,31 @@ async fn delete_during_ambiguous_create_recovers_receipt_then_waits_for_absence(
         .lock()
         .unwrap()
         .extend([Err(GatewayError::Uncertain), Ok(accepted.clone())]);
-    advance(&mut status, false, NOW, &gateway, &store)
+    advance(&mut status, false, NOW, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert_eq!(
-        advance(&mut status, true, NOW + 30, &gateway, &store)
+        advance(&mut status, true, NOW + 30, MIN_READY, &gateway, &store)
             .await
             .unwrap(),
         Outcome::Requeue
     );
     *gateway.current.lock().unwrap() = Some(accepted);
-    advance(&mut status, true, NOW + 60, &gateway, &store)
+    advance(&mut status, true, NOW + 60, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert!(status.journal.delete_accepted);
     assert_eq!(gateway.deletes.lock().unwrap().len(), 1);
     // Successful DeleteSandbox admission is not proof cleanup has completed.
     assert_eq!(
-        advance(&mut status, true, NOW + 90, &gateway, &store)
+        advance(&mut status, true, NOW + 90, MIN_READY, &gateway, &store)
             .await
             .unwrap(),
         Outcome::Requeue
     );
     *gateway.current.lock().unwrap() = None;
     assert_eq!(
-        advance(&mut status, true, NOW + 120, &gateway, &store)
+        advance(&mut status, true, NOW + 120, MIN_READY, &gateway, &store)
             .await
             .unwrap(),
         Outcome::Finalize
@@ -228,12 +230,12 @@ async fn delete_that_finds_a_different_sandbox_blocks_without_finalizing() {
         .lock()
         .unwrap()
         .push_back(Ok(accepted.clone()));
-    advance(&mut status, false, NOW, &gateway, &store)
+    advance(&mut status, false, NOW, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     *gateway.current.lock().unwrap() = Some(accepted);
     assert_eq!(
-        advance(&mut status, true, NOW + 30, &gateway, &store)
+        advance(&mut status, true, NOW + 30, MIN_READY, &gateway, &store)
             .await
             .unwrap(),
         Outcome::Requeue
@@ -255,7 +257,7 @@ async fn collisions_and_replaced_ids_are_never_adopted_or_deleted() {
         .lock()
         .unwrap()
         .push_back(Err(GatewayError::Collision));
-    advance(&mut status, false, NOW, &gateway, &store)
+    advance(&mut status, false, NOW, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert_eq!(status.reason, "NameCollision");
@@ -263,7 +265,7 @@ async fn collisions_and_replaced_ids_are_never_adopted_or_deleted() {
     // A first-attempt collision proves no record of ours exists, so deletion
     // completes without adopting or deleting the colliding record.
     assert_eq!(
-        advance(&mut status, true, NOW + 30, &gateway, &store)
+        advance(&mut status, true, NOW + 30, MIN_READY, &gateway, &store)
             .await
             .unwrap(),
         Outcome::Finalize
@@ -271,7 +273,7 @@ async fn collisions_and_replaced_ids_are_never_adopted_or_deleted() {
     assert!(status.sandbox_id.is_none());
     status.sandbox_id = Some("original".into());
     *gateway.current.lock().unwrap() = Some(remote(&status, "Ready"));
-    advance(&mut status, true, NOW + 60, &gateway, &store)
+    advance(&mut status, true, NOW + 60, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert_eq!(status.reason, "IdentityMismatch");
@@ -289,7 +291,7 @@ async fn accepted_stopped_or_missing_sandbox_is_not_recreated() {
     };
     let gateway = mock(&store);
     *gateway.current.lock().unwrap() = Some(remote(&status, "Stopped"));
-    advance(&mut status, false, NOW, &gateway, &store)
+    advance(&mut status, false, NOW, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert_eq!(status.gateway_phase.as_deref(), Some("Stopped"));
@@ -298,7 +300,7 @@ async fn accepted_stopped_or_missing_sandbox_is_not_recreated() {
         ("Ready", "Provisioned")
     );
     *gateway.current.lock().unwrap() = None;
-    advance(&mut status, false, NOW + 30, &gateway, &store)
+    advance(&mut status, false, NOW + 30, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert_eq!(status.reason, "AcceptedSandboxMissing");
@@ -317,7 +319,7 @@ async fn expired_ambiguous_create_and_delete_fail_closed() {
     let gateway = mock(&store);
     let expired = NOW + 24 * 60 * 60;
     assert_eq!(
-        advance(&mut status, true, expired, &gateway, &store)
+        advance(&mut status, true, expired, MIN_READY, &gateway, &store)
             .await
             .unwrap(),
         Outcome::Requeue
@@ -328,7 +330,7 @@ async fn expired_ambiguous_create_and_delete_fail_closed() {
     status.journal.delete_started_at = Some(NOW);
     status.journal.delete_attempts = 1;
     *gateway.current.lock().unwrap() = Some(remote(&status, "Ready"));
-    advance(&mut status, true, expired, &gateway, &store)
+    advance(&mut status, true, expired, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert_eq!(status.reason, "DeleteReplayExhausted");
@@ -347,12 +349,12 @@ async fn lost_delete_response_replays_same_request_and_never_early_finalizes() {
     let mut gateway = mock(&store);
     gateway.delete_error = true;
     *gateway.current.lock().unwrap() = Some(remote(&status, "Ready"));
-    advance(&mut status, true, NOW, &gateway, &store)
+    advance(&mut status, true, NOW, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     let mut restarted = store.durable.lock().unwrap().clone();
     assert_eq!(
-        advance(&mut restarted, true, NOW + 30, &gateway, &store)
+        advance(&mut restarted, true, NOW + 30, MIN_READY, &gateway, &store)
             .await
             .unwrap(),
         Outcome::Requeue
@@ -407,6 +409,7 @@ fn template_in_another_namespace_is_refused() {
         }),
         inputs: SandboxInputs::default(),
         stopped: false,
+        min_ready_seconds: None,
     };
     assert_eq!(spec(None).refusal("agents"), None);
     assert_eq!(spec(Some("agents")).refusal("agents"), None);
@@ -425,6 +428,7 @@ fn invalid_policy_is_refused() {
             ..SandboxInputs::default()
         },
         stopped: false,
+        min_ready_seconds: None,
     };
     assert_eq!(
         spec(serde_json::json!({"version": 1, "filesystem_policy": {"read_only": ["/usr"]}}))
@@ -454,7 +458,7 @@ async fn missing_template_or_provider_blocks_with_its_own_reason() {
             .lock()
             .unwrap()
             .push_back(Err(GatewayError::Missing(missing)));
-        advance(&mut status, false, NOW, &gateway, &store)
+        advance(&mut status, false, NOW, MIN_READY, &gateway, &store)
             .await
             .unwrap();
         assert_eq!(
@@ -462,12 +466,12 @@ async fn missing_template_or_provider_blocks_with_its_own_reason() {
             ("Blocked", reason)
         );
         // The startup fields can't change, so the controller never retries.
-        advance(&mut status, false, NOW + 3600, &gateway, &store)
+        advance(&mut status, false, NOW + 3600, MIN_READY, &gateway, &store)
             .await
             .unwrap();
         assert_eq!(gateway.creates.lock().unwrap().len(), 1);
         assert_eq!(
-            advance(&mut status, true, NOW + 3630, &gateway, &store)
+            advance(&mut status, true, NOW + 3630, MIN_READY, &gateway, &store)
                 .await
                 .unwrap(),
             Outcome::Finalize
@@ -515,6 +519,7 @@ fn generated_crd_has_no_unsigned_formats_and_exposes_printer_columns() {
             "Sandbox",
             "Phase",
             "Reason",
+            "Available",
             "Gateway Phase",
             "Template Revision",
             "Sandbox ID",
@@ -572,7 +577,11 @@ fn ready_condition_tracks_phase_and_only_moves_transition_time_on_change() {
     status.reason = "GatewayReady".into();
     status.observed_generation = 2;
     sync_conditions(&mut status, NOW + 20);
-    assert_eq!(status.conditions.len(), 1);
+    // Until a gateway observation, `Available` is False.
+    assert_eq!(status.conditions.len(), 2);
+    assert_eq!(status.conditions[1].type_, "Available");
+    assert_eq!(status.conditions[1].status, ConditionStatus::False);
+    assert_eq!(status.conditions[1].reason, "Starting");
     assert_eq!(status.conditions[0].status, ConditionStatus::True);
     assert_eq!(status.conditions[0].last_transition_time, NOW + 20);
     assert_eq!(status.conditions[0].observed_generation, 2);
@@ -604,7 +613,7 @@ async fn rejected_create_blocks_without_retry_and_deletes_cleanly() {
         .lock()
         .unwrap()
         .push_back(Err(GatewayError::Rejected));
-    advance(&mut status, false, NOW, &gateway, &store)
+    advance(&mut status, false, NOW, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert_eq!(
@@ -612,12 +621,12 @@ async fn rejected_create_blocks_without_retry_and_deletes_cleanly() {
         ("Blocked", "CreateRejected")
     );
     assert!(!store.durable.lock().unwrap().journal.create_may_exist);
-    advance(&mut status, false, NOW + 3600, &gateway, &store)
+    advance(&mut status, false, NOW + 3600, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert_eq!(gateway.creates.lock().unwrap().len(), 1);
     assert_eq!(
-        advance(&mut status, true, NOW + 3630, &gateway, &store)
+        advance(&mut status, true, NOW + 3630, MIN_READY, &gateway, &store)
             .await
             .unwrap(),
         Outcome::Finalize
@@ -637,10 +646,10 @@ async fn rejection_after_uncertain_attempt_keeps_replaying_and_blocks_deletion()
         .lock()
         .unwrap()
         .extend([Err(GatewayError::Uncertain), Err(GatewayError::Rejected)]);
-    advance(&mut status, false, NOW, &gateway, &store)
+    advance(&mut status, false, NOW, MIN_READY, &gateway, &store)
         .await
         .unwrap();
-    advance(&mut status, false, NOW + 30, &gateway, &store)
+    advance(&mut status, false, NOW + 30, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert_eq!(
@@ -649,7 +658,7 @@ async fn rejection_after_uncertain_attempt_keeps_replaying_and_blocks_deletion()
     );
     assert!(status.journal.create_may_exist);
     assert_eq!(
-        advance(&mut status, true, NOW + 60, &gateway, &store)
+        advance(&mut status, true, NOW + 60, MIN_READY, &gateway, &store)
             .await
             .unwrap(),
         Outcome::Requeue
@@ -669,7 +678,7 @@ async fn crash_after_durable_intent_never_finalizes_without_receipt() {
         .lock()
         .unwrap()
         .push_back(Err(GatewayError::Uncertain));
-    advance(&mut status, false, NOW, &gateway, &store)
+    advance(&mut status, false, NOW, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     // The intent record written before the RPC already marks possible creation.
@@ -682,7 +691,7 @@ async fn crash_after_durable_intent_never_finalizes_without_receipt() {
         .unwrap()
         .push_back(Err(GatewayError::Uncertain));
     assert_eq!(
-        advance(&mut journal, true, NOW + 30, &gateway, &store)
+        advance(&mut journal, true, NOW + 30, MIN_READY, &gateway, &store)
             .await
             .unwrap(),
         Outcome::Requeue
@@ -705,24 +714,31 @@ async fn uncertain_creates_back_off_exponentially_and_report_progressing() {
     // Attempt n waits 30 * 2^(n-1) seconds, capped at one hour.
     let mut at = NOW;
     for delay in [30, 60, 120, 240, 480, 960, 1920, 3600, 3600] {
-        advance(&mut status, false, at, &gateway, &store)
+        advance(&mut status, false, at, MIN_READY, &gateway, &store)
             .await
             .unwrap();
         assert_eq!(status.phase, "Progressing");
         let attempts = gateway.creates.lock().unwrap().len();
-        advance(&mut status, false, at + delay - 1, &gateway, &store)
-            .await
-            .unwrap();
+        advance(
+            &mut status,
+            false,
+            at + delay - 1,
+            MIN_READY,
+            &gateway,
+            &store,
+        )
+        .await
+        .unwrap();
         assert_eq!(gateway.creates.lock().unwrap().len(), attempts);
         at += delay;
     }
-    advance(&mut status, false, at, &gateway, &store)
+    advance(&mut status, false, at, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert_eq!(gateway.creates.lock().unwrap().len(), 10);
     // Ten attempts span over three hours, not five minutes.
     assert!(at - NOW > 3 * 60 * 60);
-    advance(&mut status, false, at + 3600, &gateway, &store)
+    advance(&mut status, false, at + 3600, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert_eq!(
@@ -797,7 +813,7 @@ async fn inaccessible_record_during_deletion_is_never_finalized_without_a_delete
     let mut gateway = mock(&store);
     gateway.delete_error = true;
     assert_eq!(
-        advance(&mut status, true, NOW, &gateway, &store)
+        advance(&mut status, true, NOW, MIN_READY, &gateway, &store)
             .await
             .unwrap(),
         Outcome::Requeue
@@ -806,12 +822,12 @@ async fn inaccessible_record_during_deletion_is_never_finalized_without_a_delete
     assert_eq!(gateway.deletes.lock().unwrap().len(), 1);
     // A truly missing record finalizes once a delete is accepted.
     gateway.delete_error = false;
-    advance(&mut status, true, NOW + 60, &gateway, &store)
+    advance(&mut status, true, NOW + 60, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert!(status.journal.delete_accepted);
     assert_eq!(
-        advance(&mut status, true, NOW + 120, &gateway, &store)
+        advance(&mut status, true, NOW + 120, MIN_READY, &gateway, &store)
             .await
             .unwrap(),
         Outcome::Finalize
@@ -839,7 +855,7 @@ async fn sleeping_and_waking_keep_health_while_errors_block() {
         ("Unknown", ("Blocked", "GatewayNotReady")),
     ] {
         *gateway.current.lock().unwrap() = Some(remote(&status, phase));
-        advance(&mut status, false, NOW, &gateway, &store)
+        advance(&mut status, false, NOW, MIN_READY, &gateway, &store)
             .await
             .unwrap();
         assert_eq!(
@@ -932,6 +948,7 @@ fn spec_with(providers: &[&str], policy: Option<serde_json::Value>, stopped: boo
             ..SandboxInputs::default()
         },
         stopped,
+        min_ready_seconds: None,
     }
 }
 
@@ -1013,7 +1030,7 @@ async fn a_refused_change_blocks_the_sandbox_until_the_spec_changes() {
         .lock()
         .unwrap()
         .push_back(Ok(accepted.clone()));
-    advance(&mut status, false, NOW, &gateway, &store)
+    advance(&mut status, false, NOW, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     *gateway.current.lock().unwrap() = Some(accepted);
@@ -1022,11 +1039,289 @@ async fn a_refused_change_blocks_the_sandbox_until_the_spec_changes() {
         refused_generation: 2,
         ..status.applied()
     });
-    advance(&mut status, false, NOW + 30, &gateway, &store)
+    advance(&mut status, false, NOW + 30, MIN_READY, &gateway, &store)
         .await
         .unwrap();
     assert_eq!(
         (status.phase.as_str(), status.reason.as_str()),
         ("Blocked", "UpdateRejected")
     );
+}
+
+fn observed(status: &SandboxStatus, phase: &str) -> RemoteSandbox {
+    RemoteSandbox {
+        policy_version: 1,
+        ..remote(status, phase)
+    }
+}
+
+fn available_reason(
+    status: &mut SandboxStatus,
+    remote: &RemoteSandbox,
+    now: i64,
+) -> (ConditionStatus, &'static str) {
+    status.observe_restarts(remote.restart_count, now);
+    availability(remote, status, now, MIN_READY)
+}
+
+#[test]
+fn availability_reports_each_reason() {
+    let mut status = created_with(&[], Some(serde_json::json!({"version": 1})));
+    let cases = [
+        ("Ready", 1, 0, ConditionStatus::True, "Running"),
+        ("Ready", 0, 0, ConditionStatus::False, "PolicyNotLoaded"),
+        ("Ready", 1, 2, ConditionStatus::False, "EndpointUnreachable"),
+        ("Provisioning", 0, 0, ConditionStatus::False, "Starting"),
+        ("Starting", 0, 0, ConditionStatus::False, "Starting"),
+        ("Stopped", 0, 0, ConditionStatus::True, "Stopped"),
+        ("Stopping", 0, 0, ConditionStatus::True, "Stopped"),
+        ("Suspended", 0, 0, ConditionStatus::True, "Suspended"),
+        ("Completed", 0, 0, ConditionStatus::True, "Completed"),
+        ("Error", 1, 0, ConditionStatus::False, "GatewayNotReady"),
+        ("Unknown", 1, 0, ConditionStatus::False, "GatewayNotReady"),
+    ];
+    for (phase, policy_version, unreachable_endpoints, expected, reason) in cases {
+        let remote = RemoteSandbox {
+            policy_version,
+            unreachable_endpoints,
+            ..remote(&status, phase)
+        };
+        assert_eq!(
+            available_reason(&mut status, &remote, NOW),
+            (expected, reason),
+            "{phase}"
+        );
+    }
+}
+
+#[test]
+fn policy_version_follows_the_last_policy_applied() {
+    // The gateway's default policy needs no version.
+    let mut status = created_with(&[], None);
+    assert_eq!(status.expected_policy_version(), 0);
+    let default_policy = RemoteSandbox {
+        policy_version: 0,
+        ..remote(&status, "Ready")
+    };
+    assert_eq!(
+        available_reason(&mut status, &default_policy, NOW).1,
+        "Running"
+    );
+    // A policy sent at creation is version 1; a later update has the version
+    // the gateway assigned.
+    let mut status = created_with(&[], Some(serde_json::json!({"version": 1})));
+    assert_eq!(status.expected_policy_version(), 1);
+    status.applied = Some(Applied {
+        policy_version: Some(4),
+        ..status.applied()
+    });
+    let stale = RemoteSandbox {
+        policy_version: 3,
+        ..remote(&status, "Ready")
+    };
+    assert_eq!(
+        available_reason(&mut status, &stale, NOW).1,
+        "PolicyNotLoaded"
+    );
+    let loaded = RemoteSandbox {
+        policy_version: 4,
+        ..remote(&status, "Ready")
+    };
+    assert_eq!(available_reason(&mut status, &loaded, NOW).1, "Running");
+}
+
+#[test]
+fn a_restart_holds_availability_for_min_ready_seconds() {
+    let mut status = created_with(&[], Some(serde_json::json!({"version": 1})));
+    let running = observed(&status, "Ready");
+    assert_eq!(available_reason(&mut status, &running, NOW).1, "Running");
+    assert_eq!(status.restart_window_remaining(NOW, MIN_READY), None);
+
+    let restarted = RemoteSandbox {
+        restart_count: 1,
+        ..observed(&status, "Ready")
+    };
+    assert_eq!(
+        available_reason(&mut status, &restarted, NOW + 100),
+        (ConditionStatus::False, "CrashLooping")
+    );
+    assert_eq!(status.last_restart_time, Some(NOW + 100));
+    // The window runs from the increase, not from each observation.
+    assert_eq!(
+        available_reason(&mut status, &restarted, NOW + 129).1,
+        "CrashLooping"
+    );
+    assert_eq!(
+        status.restart_window_remaining(NOW + 129, MIN_READY),
+        Some(1)
+    );
+    assert_eq!(
+        available_reason(&mut status, &restarted, NOW + 130),
+        (ConditionStatus::True, "Running")
+    );
+    assert_eq!(status.restart_window_remaining(NOW + 130, MIN_READY), None);
+    // A longer minReadySeconds holds it longer.
+    assert_eq!(
+        availability(&restarted, &status, NOW + 130, 60).1,
+        "CrashLooping"
+    );
+    // A crash loop outranks the starting phase, but not a stopped sandbox.
+    let again = RemoteSandbox {
+        restart_count: 2,
+        ..observed(&status, "Starting")
+    };
+    assert_eq!(
+        available_reason(&mut status, &again, NOW + 200).1,
+        "CrashLooping"
+    );
+    let stopped = RemoteSandbox {
+        restart_count: 2,
+        ..observed(&status, "Stopped")
+    };
+    assert_eq!(
+        available_reason(&mut status, &stopped, NOW + 201).1,
+        "Stopped"
+    );
+    // A count that resets and rises again is a new restart.
+    let reset = observed(&status, "Ready");
+    assert_eq!(
+        available_reason(&mut status, &reset, NOW + 300).1,
+        "Running"
+    );
+    let rising = RemoteSandbox {
+        restart_count: 1,
+        ..observed(&status, "Ready")
+    };
+    assert_eq!(
+        available_reason(&mut status, &rising, NOW + 301).1,
+        "CrashLooping"
+    );
+}
+
+#[test]
+fn a_first_observation_with_restarts_starts_the_window() {
+    let mut status = created_with(&[], None);
+    let restarted = RemoteSandbox {
+        restart_count: 3,
+        ..observed(&status, "Ready")
+    };
+    assert_eq!(
+        available_reason(&mut status, &restarted, NOW).1,
+        "CrashLooping"
+    );
+    assert_eq!(status.restart_count, Some(3));
+}
+
+#[tokio::test]
+async fn advance_sets_available_from_the_gateway_observation() {
+    let mut status = initial();
+    status.sandbox_id = Some("gateway-id".into());
+    sync_conditions(&mut status, NOW);
+    let available = |status: &SandboxStatus| {
+        status
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "Available")
+            .map(|c| (c.status, c.reason.clone()))
+            .unwrap()
+    };
+    assert_eq!(
+        available(&status),
+        (ConditionStatus::False, "Starting".to_owned())
+    );
+    let store = Store {
+        durable: Mutex::new(status.clone()),
+        fail: false,
+    };
+    let gateway = mock(&store);
+    *gateway.current.lock().unwrap() = Some(RemoteSandbox {
+        restart_count: 1,
+        ..remote(&status, "Ready")
+    });
+    advance(&mut status, false, NOW, MIN_READY, &gateway, &store)
+        .await
+        .unwrap();
+    assert_eq!(
+        available(&status),
+        (ConditionStatus::False, "CrashLooping".to_owned())
+    );
+    advance(
+        &mut status,
+        false,
+        NOW + MIN_READY,
+        MIN_READY,
+        &gateway,
+        &store,
+    )
+    .await
+    .unwrap();
+    assert!(status.is_available());
+    assert_eq!(status.conditions[1].last_transition_time, NOW + MIN_READY);
+    // The Ready condition is unaffected by availability.
+    sync_conditions(&mut status, NOW + MIN_READY);
+    assert_eq!(status.conditions[0].status, ConditionStatus::True);
+    // A sandbox the gateway refused is never provisioned.
+    let mut refused = initial();
+    refused.phase = "Blocked".into();
+    refused.reason = "CreateRejected".into();
+    sync_conditions(&mut refused, NOW);
+    assert_eq!(
+        available(&refused),
+        (ConditionStatus::False, "NotProvisioned".to_owned())
+    );
+}
+
+#[test]
+fn template_rollout_counts_updated_and_available_sandboxes() {
+    let sandbox = |template: &str, revision: &str, available: bool| {
+        let mut sandbox = openshell_k8s_controller::OpenShellSandbox::new(
+            "agent",
+            SandboxSpec {
+                template_ref: Some(TemplateRef {
+                    name: template.into(),
+                    namespace: None,
+                }),
+                inputs: SandboxInputs::default(),
+                stopped: false,
+                min_ready_seconds: None,
+            },
+        );
+        let mut status = initial();
+        status.sandbox_id = Some("gateway-id".into());
+        status.template_revision = Some(revision.into());
+        let remote = RemoteSandbox {
+            restart_count: u32::from(!available),
+            ..remote(&status, "Ready")
+        };
+        openshell_k8s_controller::sync_available(&mut status, &remote, NOW, MIN_READY);
+        sandbox.status = Some(status);
+        sandbox
+    };
+    let mut deleting = sandbox("agent", "agent-r2", true);
+    deleting.metadata.deletion_timestamp =
+        Some(serde_json::from_value(serde_json::json!("2026-11-11T00:00:00Z")).unwrap());
+    let sandboxes = [
+        sandbox("agent", "agent-r2", true),
+        sandbox("agent", "agent-r2", false),
+        sandbox("agent", "agent-r1", true),
+        sandbox("other", "agent-r2", true),
+        deleting,
+    ];
+    assert_eq!(rollout("agent", "agent-r2", &sandboxes), (2, 1));
+}
+
+#[test]
+fn min_ready_seconds_is_mutable_and_defaults_to_30() {
+    let spec = spec_with(&[], None, false);
+    assert_eq!(spec.min_ready_seconds(), 30);
+    let crd = crd().unwrap();
+    let schema = &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"];
+    assert_eq!(
+        schema["properties"]["minReadySeconds"]["minimum"].as_f64(),
+        Some(0.0)
+    );
+    let rule = schema["x-kubernetes-validations"][0]["rule"]
+        .as_str()
+        .unwrap();
+    assert!(!rule.contains("minReadySeconds"));
 }

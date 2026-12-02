@@ -15,6 +15,9 @@ pub mod template;
 
 pub const FINALIZER: &str = "openshell.ai/gateway-cleanup";
 pub const READY_CONDITION: &str = "Ready";
+pub const AVAILABLE_CONDITION: &str = "Available";
+/// Seconds the restart count must stay unchanged before a sandbox is available.
+pub const DEFAULT_MIN_READY_SECONDS: i64 = 30;
 const REPLAY_SECONDS: i64 = 23 * 60 * 60;
 const MAX_ATTEMPTS: i32 = 10;
 const BASE_BACKOFF_SECONDS: i64 = 30;
@@ -74,6 +77,7 @@ pub fn next_observation(status: &SandboxStatus, now: i64, deleting: bool, settle
     printcolumn = r#"{"name":"Sandbox","type":"string","jsonPath":".status.sandboxName"}"#,
     printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#,
     printcolumn = r#"{"name":"Reason","type":"string","jsonPath":".status.reason"}"#,
+    printcolumn = r#"{"name":"Available","type":"string","jsonPath":".status.conditions[?(@.type==\"Available\")].status"}"#,
     printcolumn = r#"{"name":"Gateway Phase","type":"string","jsonPath":".status.gatewayPhase"}"#,
     printcolumn = r#"{"name":"Template Revision","type":"string","priority":1,"jsonPath":".status.templateRevision"}"#,
     printcolumn = r#"{"name":"Sandbox ID","type":"string","priority":1,"jsonPath":".status.sandboxId"}"#,
@@ -93,6 +97,22 @@ pub struct SandboxSpec {
     /// sandbox that someone else stopped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+    /// Seconds the agent must run without a restart before the sandbox is
+    /// `Available`. Defaults to 30.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0))]
+    pub min_ready_seconds: Option<i32>,
+}
+
+impl SandboxSpec {
+    /// `minReadySeconds`, or its default.
+    #[must_use]
+    pub fn min_ready_seconds(&self) -> i64 {
+        self.min_ready_seconds
+            .map_or(DEFAULT_MIN_READY_SECONDS, |seconds| {
+                i64::from(seconds.max(0))
+            })
+    }
 }
 
 /// A change to a provisioned sandbox that doesn't need a new resource.
@@ -126,6 +146,9 @@ pub struct Applied {
     /// The spec generation that `refused` applies to.
     #[serde(default)]
     pub refused_generation: i64,
+    /// The version the gateway assigned to `policy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<i64>,
 }
 
 impl SandboxStatus {
@@ -138,6 +161,118 @@ impl SandboxStatus {
             ..Applied::default()
         })
     }
+
+    /// The policy version the gateway must report loaded: the version of the
+    /// last policy applied, 1 for a policy sent at creation, or 0 when the
+    /// sandbox uses the gateway's default policy.
+    #[must_use]
+    pub fn expected_policy_version(&self) -> i64 {
+        let applied = self.applied();
+        applied
+            .policy_version
+            .unwrap_or_else(|| i64::from(applied.policy.is_some()))
+    }
+
+    /// Records the gateway's restart count, and when it last increased.
+    pub fn observe_restarts(&mut self, count: u32, now: i64) {
+        let count = i64::from(count);
+        if self.restart_count.map_or(count > 0, |last| count > last) {
+            self.last_restart_time = Some(now);
+        }
+        self.restart_count = Some(count);
+    }
+
+    /// Seconds until `minReadySeconds` has passed since the last restart, if
+    /// it hasn't yet.
+    #[must_use]
+    pub fn restart_window_remaining(&self, now: i64, min_ready_seconds: i64) -> Option<i64> {
+        self.last_restart_time
+            .map(|restarted| restarted.saturating_add(min_ready_seconds) - now)
+            .filter(|remaining| *remaining > 0)
+    }
+
+    /// Whether the `Available` condition is `True`.
+    #[must_use]
+    pub fn is_available(&self) -> bool {
+        self.conditions
+            .iter()
+            .any(|c| c.type_ == AVAILABLE_CONDITION && c.status == ConditionStatus::True)
+    }
+}
+
+/// The `Available` condition's status and reason for a gateway observation.
+///
+/// A stopped, suspended, or completed sandbox is available, so stopping a
+/// sandbox doesn't change application health. Otherwise the sandbox must be
+/// `Ready`, run the policy the controller applied, have no endpoint whose
+/// last exchange failed, and not have restarted for `min_ready_seconds`.
+/// Call [`SandboxStatus::observe_restarts`] with the observation first.
+#[must_use]
+pub fn availability(
+    remote: &RemoteSandbox,
+    status: &SandboxStatus,
+    now: i64,
+    min_ready_seconds: i64,
+) -> (ConditionStatus, &'static str) {
+    match remote.phase.as_str() {
+        "Stopping" | "Stopped" => return (ConditionStatus::True, "Stopped"),
+        "Suspending" | "Suspended" => return (ConditionStatus::True, "Suspended"),
+        "Completed" => return (ConditionStatus::True, "Completed"),
+        _ => {}
+    }
+    if status
+        .restart_window_remaining(now, min_ready_seconds)
+        .is_some()
+    {
+        return (ConditionStatus::False, "CrashLooping");
+    }
+    match remote.phase.as_str() {
+        "Ready" if i64::from(remote.policy_version) < status.expected_policy_version() => {
+            (ConditionStatus::False, "PolicyNotLoaded")
+        }
+        "Ready" if remote.unreachable_endpoints > 0 => {
+            (ConditionStatus::False, "EndpointUnreachable")
+        }
+        "Ready" => (ConditionStatus::True, "Running"),
+        "Provisioning" | "Starting" => (ConditionStatus::False, "Starting"),
+        _ => (ConditionStatus::False, "GatewayNotReady"),
+    }
+}
+
+/// Fixed text for each `Available` reason.
+fn available_message(reason: &str) -> &'static str {
+    match reason {
+        "Running" => "The agent runs with its policy and has not restarted recently.",
+        "Stopped" => "The sandbox is stopped.",
+        "Suspended" => "The sandbox is suspended.",
+        "Completed" => "The sandbox's command completed.",
+        "CrashLooping" => "The agent restarted within minReadySeconds.",
+        "PolicyNotLoaded" => "The sandbox hasn't loaded the policy the controller applied.",
+        "EndpointUnreachable" => "The last exchange with a configured endpoint failed.",
+        "GatewayNotReady" => "The gateway reports the sandbox in an error or unknown phase.",
+        "NotProvisioned" => "The gateway refused the sandbox.",
+        _ => "The sandbox is starting.",
+    }
+}
+
+/// Sets the `Available` condition from a gateway observation.
+pub fn sync_available(
+    status: &mut SandboxStatus,
+    remote: &RemoteSandbox,
+    now: i64,
+    min_ready_seconds: i64,
+) {
+    status.observe_restarts(remote.restart_count, now);
+    let (desired, reason) = availability(remote, status, now, min_ready_seconds);
+    sync_typed_condition(
+        &mut status.conditions,
+        AVAILABLE_CONDITION,
+        desired,
+        reason,
+        available_message(reason),
+        status.observed_generation,
+        now,
+    );
 }
 
 /// Changes that bring a provisioned sandbox in line with its spec, in order.
@@ -394,6 +529,18 @@ pub struct SandboxStatus {
     /// Changes applied after creation. Absent until the first one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied: Option<Applied>,
+    /// The agent's restart count in its current crash loop, as the gateway
+    /// last reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_count: Option<i64>,
+    /// When the controller saw the restart count increase.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rfc3339::option"
+    )]
+    #[schemars(with = "Option<Rfc3339Time>")]
+    pub last_restart_time: Option<i64>,
     pub journal: Journal,
 }
 
@@ -413,6 +560,8 @@ impl SandboxStatus {
             template_revision: Some(binding.workload_template.clone()),
             gateway_phase: None,
             applied: None,
+            restart_count: None,
+            last_restart_time: None,
             journal: Journal {
                 binding,
                 create_attempts: 0,
@@ -485,9 +634,11 @@ fn ready_status(phase: &str, reason: &str) -> ConditionStatus {
     }
 }
 
-/// Derive `status.conditions` from `phase` and `reason`.
+/// Derive the `Ready` condition from `phase` and `reason`.
 ///
-/// `lastTransitionTime` changes only when the condition status changes.
+/// Gateway observations set `Available`; until the gateway accepts the
+/// sandbox, it is `False`. `lastTransitionTime` changes only when a
+/// condition's status changes.
 pub fn sync_conditions(status: &mut SandboxStatus, now: i64) {
     sync_condition(
         &mut status.conditions,
@@ -497,6 +648,26 @@ pub fn sync_conditions(status: &mut SandboxStatus, now: i64) {
         status.observed_generation,
         now,
     );
+    let observed = status
+        .conditions
+        .iter()
+        .any(|c| c.type_ == AVAILABLE_CONDITION);
+    if status.sandbox_id.is_none() || !observed {
+        let reason = if status.sandbox_id.is_none() && status.phase == "Blocked" {
+            "NotProvisioned"
+        } else {
+            "Starting"
+        };
+        sync_typed_condition(
+            &mut status.conditions,
+            AVAILABLE_CONDITION,
+            ConditionStatus::False,
+            reason,
+            available_message(reason),
+            status.observed_generation,
+            now,
+        );
+    }
 }
 
 /// Set the `Ready` condition. `lastTransitionTime` changes only when its
@@ -509,7 +680,29 @@ pub fn sync_condition(
     generation: i64,
     now: i64,
 ) {
-    if let Some(condition) = conditions.iter_mut().find(|c| c.type_ == READY_CONDITION) {
+    sync_typed_condition(
+        conditions,
+        READY_CONDITION,
+        desired,
+        reason,
+        message,
+        generation,
+        now,
+    );
+}
+
+/// Set the condition of type `type_`. `lastTransitionTime` changes only when
+/// its status changes.
+pub fn sync_typed_condition(
+    conditions: &mut Vec<Condition>,
+    type_: &str,
+    desired: ConditionStatus,
+    reason: &str,
+    message: &str,
+    generation: i64,
+    now: i64,
+) {
+    if let Some(condition) = conditions.iter_mut().find(|c| c.type_ == type_) {
         if condition.status != desired {
             condition.status = desired;
             condition.last_transition_time = now;
@@ -519,7 +712,7 @@ pub fn sync_condition(
         condition.observed_generation = generation;
     } else {
         conditions.push(Condition {
-            type_: READY_CONDITION.into(),
+            type_: type_.into(),
             status: desired,
             reason: reason.into(),
             message: message.into(),
@@ -664,11 +857,17 @@ mod rfc3339 {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RemoteSandbox {
     pub id: String,
     pub name: String,
     pub phase: String,
+    /// The policy version the sandbox reports loaded.
+    pub policy_version: u32,
+    /// Restarts in the agent's current crash loop.
+    pub restart_count: u32,
+    /// Configured endpoints whose last exchange failed.
+    pub unreachable_endpoints: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -723,14 +922,15 @@ pub trait Gateway: Send + Sync {
     async fn get(&self, binding: &Binding) -> Result<Option<RemoteSandbox>, GatewayError>;
     /// Deletes the sandbox only if its gateway ID is `sandbox_id`.
     async fn delete(&self, binding: &Binding, sandbox_id: &str) -> Result<(), GatewayError>;
-    /// Applies one change to a provisioned sandbox. `Rejected` and `Missing`
-    /// are final for this spec; `Uncertain` is retried.
+    /// Applies one change to a provisioned sandbox, returning the policy
+    /// version the gateway assigned to a policy change. `Rejected` and
+    /// `Missing` are final for this spec; `Uncertain` is retried.
     async fn update(
         &self,
         _binding: &Binding,
         _update: &Update,
         _spec: &SandboxSpec,
-    ) -> Result<(), GatewayError> {
+    ) -> Result<Option<u32>, GatewayError> {
         Err(GatewayError::Uncertain)
     }
 }
@@ -762,6 +962,7 @@ pub async fn advance(
     status: &mut SandboxStatus,
     deleting: bool,
     now: i64,
+    min_ready_seconds: i64,
     gateway: &dyn Gateway,
     persistence: &dyn Persistence,
 ) -> Result<Outcome, PersistenceError> {
@@ -877,6 +1078,7 @@ pub async fn advance(
         Ok(None) => status.report("Blocked", "AcceptedSandboxMissing"),
         Ok(Some(remote)) => {
             status.gateway_phase = Some(remote.phase.clone());
+            sync_available(status, &remote, now, min_ready_seconds);
             // Stopped, completed, and missing records never trigger Create/Start.
             // Status describes the declaration, not the runtime: a provisioned
             // sandbox that is stopped, suspended, or completed stays Ready, so

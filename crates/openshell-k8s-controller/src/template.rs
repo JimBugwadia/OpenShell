@@ -16,7 +16,7 @@ use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{Condition, ConditionStatus, GatewayError, sync_condition};
+use crate::{Condition, ConditionStatus, GatewayError, OpenShellSandbox, sync_condition};
 
 /// Gateway label naming the family that a revision belongs to.
 pub const FAMILY_LABEL: &str = "openshell.ai/template-family";
@@ -39,6 +39,8 @@ const MAX_REVISION_NAME: usize = 63;
     printcolumn = r#"{"name":"Phase","type":"string","jsonPath":".status.phase"}"#,
     printcolumn = r#"{"name":"Reason","type":"string","jsonPath":".status.reason"}"#,
     printcolumn = r#"{"name":"Revision","type":"string","jsonPath":".status.currentRevision"}"#,
+    printcolumn = r#"{"name":"Updated","type":"integer","jsonPath":".status.updatedSandboxes"}"#,
+    printcolumn = r#"{"name":"Available","type":"integer","jsonPath":".status.availableSandboxes"}"#,
     printcolumn = r#"{"name":"Age","type":"date","jsonPath":".metadata.creationTimestamp"}"#
 )]
 #[serde(rename_all = "camelCase")]
@@ -75,6 +77,12 @@ pub struct TemplateStatus {
     /// Gateway template that new sandboxes use for this generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_revision: Option<String>,
+    /// Sandboxes that run `currentRevision`.
+    #[serde(default)]
+    pub updated_sandboxes: i32,
+    /// Sandboxes that run `currentRevision` and are `Available`.
+    #[serde(default)]
+    pub available_sandboxes: i32,
 }
 
 impl TemplateStatus {
@@ -180,4 +188,37 @@ pub fn apply_publish(
             status.report(generation, "Progressing", "PublishUncertain", now);
         }
     }
+}
+
+/// How many sandboxes reference the template `name` and run `revision`, and
+/// how many of those are `Available`. Sandboxes being deleted don't count.
+#[must_use]
+pub fn rollout<'a>(
+    name: &str,
+    revision: &str,
+    sandboxes: impl IntoIterator<Item = &'a OpenShellSandbox>,
+) -> (i32, i32) {
+    let mut updated = 0;
+    let mut available = 0;
+    for sandbox in sandboxes {
+        let references = sandbox
+            .spec
+            .template_ref
+            .as_ref()
+            .is_some_and(|reference| reference.name == name);
+        let Some(status) = sandbox.status.as_ref() else {
+            continue;
+        };
+        if !references
+            || sandbox.metadata.deletion_timestamp.is_some()
+            || status.template_revision.as_deref() != Some(revision)
+        {
+            continue;
+        }
+        updated += 1;
+        if status.is_available() {
+            available += 1;
+        }
+    }
+    (updated, available)
 }

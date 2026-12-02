@@ -27,6 +27,9 @@ spec:
         - jsonPath: .status.reason
           name: Reason
           type: string
+        - jsonPath: .status.conditions[?(@.type=="Available")].status
+          name: Available
+          type: string
         - jsonPath: .status.gatewayPhase
           name: Gateway Phase
           type: string
@@ -58,6 +61,14 @@ spec:
                   items:
                     type: string
                   type: array
+                minReadySeconds:
+                  description: |-
+                    Seconds the agent must run without a restart before the sandbox is
+                    `Available`. Defaults to 30.
+                  format: int32
+                  minimum: 0.0
+                  nullable: true
+                  type: integer
                 policy:
                   description: |-
                     The sandbox policy, in the same format as `openshell sandbox create
@@ -175,6 +186,11 @@ spec:
                       description: The last policy applied, in the spec's format.
                       type: object
                       x-kubernetes-preserve-unknown-fields: true
+                    policyVersion:
+                      description: The version the gateway assigned to `policy`.
+                      format: int64
+                      nullable: true
+                      type: integer
                     providers:
                       default: []
                       description: Providers attached to the sandbox.
@@ -390,6 +406,11 @@ spec:
                     - deleteAccepted
                     - deleteAttempts
                   type: object
+                lastRestartTime:
+                  description: When the controller saw the restart count increase.
+                  format: date-time
+                  nullable: true
+                  type: string
                 observedGeneration:
                   format: int64
                   type: integer
@@ -397,6 +418,13 @@ spec:
                   type: string
                 reason:
                   type: string
+                restartCount:
+                  description: |-
+                    The agent's restart count in its current crash loop, as the gateway
+                    last reported it.
+                  format: int64
+                  nullable: true
+                  type: integer
                 sandboxId:
                   nullable: true
                   type: string
@@ -448,6 +476,12 @@ spec:
         - jsonPath: .status.currentRevision
           name: Revision
           type: string
+        - jsonPath: .status.updatedSandboxes
+          name: Updated
+          type: integer
+        - jsonPath: .status.availableSandboxes
+          name: Available
+          type: integer
         - jsonPath: .metadata.creationTimestamp
           name: Age
           type: date
@@ -484,6 +518,11 @@ spec:
             status:
               nullable: true
               properties:
+                availableSandboxes:
+                  default: 0
+                  description: Sandboxes that run `currentRevision` and are `Available`.
+                  format: int32
+                  type: integer
                 conditions:
                   default: []
                   items:
@@ -530,6 +569,11 @@ spec:
                   type: string
                 reason:
                   type: string
+                updatedSandboxes:
+                  default: 0
+                  description: Sandboxes that run `currentRevision`.
+                  format: int32
+                  type: integer
               required:
                 - observedGeneration
                 - phase
