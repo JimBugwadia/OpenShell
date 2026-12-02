@@ -481,8 +481,35 @@ implementation, with tests and docs, is on
    namespace finishes and removes its gateway objects, and that Argo CD
    reports sync, health, self-heal, and prune correctly.
 
-Template startup tuning for warm pools follows the first release, with the
-revision rules in [Resources](#resources).
+Potential follow-ups after the first release:
+
+- **Warm pools.** Template startup tuning, with the revision rules in
+  [Resources](#resources).
+- **A read-only runtime view.** A `SandboxRuntime` resource in its own API
+  group, such as `runtime.openshell.ai`, served by an aggregated API server
+  that reads live state from the gateway, the way metrics-server serves
+  `PodMetrics` next to Pods. It would show phase, restarts, endpoints, and
+  sandboxes that the controller doesn't manage, such as session sandboxes,
+  with no etcd writes, and would replace `gatewayPhase` in sandbox status.
+
+  It's deferred because an aggregated API puts its server in the cluster's
+  discovery path. While the server is unavailable, discovery for its group
+  fails, clients that discover every group report errors, and namespace
+  deletion stalls with `NamespaceDeletionDiscoveryFailure` because the
+  namespace controller can't confirm the namespace is empty. CRDs avoid this
+  because kube-apiserver serves them. The view therefore needs:
+
+  - At least two replicas, a PodDisruptionBudget, and anti-affinity, like
+    other critical cluster add-ons.
+  - Independence from the gateway: it keeps serving discovery, and returns a
+    stale or empty view with a condition instead of an error when the gateway
+    is unreachable, so a gateway outage doesn't become a cluster outage.
+  - Read-only access, which avoids admission and write semantics.
+  - Delegated authentication, authorization with SubjectAccessReview, and an
+    exclusion for its API group in GitOps tools.
+
+  `Available` and `gatewayPhase` cover the first release's needs without
+  that commitment.
 
 The API starts at `v1alpha1`, so field changes before `v1beta1` don't need
 conversion webhooks. Graduating to `v1beta1` needs a load test that confirms
@@ -526,8 +553,9 @@ nothing in etcd and has one source of truth. But a cluster can register only
 one server for each API group and version, so it can't serve several gateways.
 If the gateway is down, discovery and namespace deletion stall, and watch,
 server-side apply, and admission need custom work. An aggregated server
-remains a good fit for a later read-only runtime view that shows live state
-with no etcd writes, not for declared intent.
+remains a good fit for a read-only runtime view that shows live state with no
+etcd writes, not for declared intent; see the follow-ups in
+[Implementation plan](#implementation-plan).
 
 ### The driver's `agents.x-k8s.io/Sandbox` objects
 
