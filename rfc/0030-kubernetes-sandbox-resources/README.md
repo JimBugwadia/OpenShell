@@ -90,8 +90,9 @@ install and run.
   possible later work.
 - **Rollout strategies.** No canaries, session migration, or zero-downtime
   replacement. Delivery tools handle those.
-- **A policy resource, templates shared across namespaces, and sandbox sets.**
-  These can be added later without changing the fields defined here.
+- **A policy resource, templates shared across namespaces, sandbox sets, and
+  more than one workspace per namespace.** These can be added later without
+  changing the fields defined here.
 
 ## Proposal
 
@@ -229,6 +230,16 @@ kubectl label namespace agents openshell.ai/workspace=agents
   report `WorkspaceConflict`. Resource names are unique only within a
   namespace, so two namespaces in one workspace could overwrite each other's
   objects.
+- **Each namespace has one workspace.** Kubernetes RBAC on the namespace is
+  then the workspace's access control. A Role can't tell workspaces apart
+  within a namespace, so mapping several workspaces to one namespace would
+  give everyone who can write to it access to all of them, and their
+  providers would share its Secrets. This is deferred until a use case needs
+  it, such as one team with several workspaces. It can be added without
+  changing existing resources: an optional, immutable `spec.workspace` that
+  defaults to the label's workspace, and a namespace annotation that lists
+  the other workspaces the namespace may use. Each workspace would still
+  have one namespace, so gateway names and cleanup stay the same.
 - **The controller creates missing workspaces.** If the gateway lists the
   controller in `workspace_provisioners`, the controller becomes the manager
   of each workspace it creates. Adding a team then needs only a label, not a
