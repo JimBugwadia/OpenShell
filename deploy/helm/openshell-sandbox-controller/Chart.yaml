@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 apiVersion: v2
-name: openshell-k8s-controller
+name: openshell-sandbox-controller
 description: Experimental controller that applies OpenShell Kubernetes resources through an OpenShell gateway
 type: application
 version: 0.0.0

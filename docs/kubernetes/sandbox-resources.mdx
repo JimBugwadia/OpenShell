@@ -60,11 +60,11 @@ another client certificate, install the gateway chart with
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: openshell-k8s-controller
+  name: openshell-sandbox-controller
   namespace: openshell
 spec:
-  secretName: openshell-k8s-controller-tls
-  commonName: openshell-k8s-controller
+  secretName: openshell-sandbox-controller-tls
+  commonName: openshell-sandbox-controller
   subject:
     organizationalUnits: [openshell-user]
   privateKey:
@@ -89,7 +89,7 @@ workspace it creates, with no gateway change per workspace:
 ```yaml
 gatewayConfig:
   openshell.gateway:
-    workspace_provisioners: ["mtls:openshell-k8s-controller"]
+    workspace_provisioners: ["mtls:openshell-sandbox-controller"]
 ```
 
 Upgrade the gateway with these values. To use a workspace that already
@@ -106,7 +106,7 @@ up. Copy the certificate from the gateway namespace:
 ```shell
 kubectl create namespace openshell-controller
 for f in ca.crt tls.crt tls.key; do
-  kubectl -n openshell get secret openshell-k8s-controller-tls \
+  kubectl -n openshell get secret openshell-sandbox-controller-tls \
     -o "jsonpath={.data.${f//./\\.}}" | base64 -d > "$f"
 done
 kubectl -n openshell-controller create secret generic gateway-tls \
@@ -119,11 +119,11 @@ reloads the files without a restart.
 
 ### Install the Chart
 
-Install the chart from `deploy/helm/openshell-k8s-controller` in the
+Install the chart from `deploy/helm/openshell-sandbox-controller` in the
 OpenShell repository:
 
 ```shell
-helm install openshell-controller deploy/helm/openshell-k8s-controller \
+helm install openshell-controller deploy/helm/openshell-sandbox-controller \
   --namespace openshell-controller --wait \
   --set gateway.url=https://openshell.openshell.svc:8080 \
   --set gateway.tls.secretName=gateway-tls \
@@ -133,7 +133,7 @@ helm install openshell-controller deploy/helm/openshell-k8s-controller \
 The chart installs the CRDs, RBAC, an admission policy, and a Deployment with
 leader election. It can also create ClusterRoles for platform engineers and
 developers, which you bind in each namespace. For every value, see the
-[chart README](https://github.com/ai-openshell/openshell/tree/main/deploy/helm/openshell-k8s-controller).
+[chart README](https://github.com/ai-openshell/openshell/tree/main/deploy/helm/openshell-sandbox-controller).
 
 ### Add a Namespace
 
@@ -152,7 +152,7 @@ it's the manager:
 openshell workspace get agents
 ```
 
-The output includes `Managers: mtls:openshell-k8s-controller`.
+The output includes `Managers: mtls:openshell-sandbox-controller`.
 
 The controller reads Secrets only for providers that reference them, and only
 in namespaces where a RoleBinding grants its Secrets ClusterRole. A namespace

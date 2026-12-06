@@ -83,12 +83,12 @@ kubectl -n agent-sandbox-system rollout status deployment
 Build the gateway image and load it into the cluster:
 
 ```shell
-COMPONENT=gateway IMAGE_TAG=demo tasks/scripts/build-k8s-controller-image.sh
+COMPONENT=gateway IMAGE_TAG=demo tasks/scripts/build-sandbox-controller-image.sh
 kind load docker-image openshell/gateway:demo --name openshell
 ```
 
 Install the gateway chart from `deploy/helm/openshell` with cert-manager, and
-list the controller's identity, `CN=openshell-k8s-controller`, as a workspace
+list the controller's identity, `CN=openshell-sandbox-controller`, as a workspace
 provisioner, so it becomes the manager of each workspace it creates. You issue
 that certificate when you install the controller. The sandbox and supervisor
 images use the upstream commit your checkout is based on:
@@ -99,7 +99,7 @@ certManager:
   enabled: true
 gatewayConfig:
   openshell.gateway:
-    workspace_provisioners: ["mtls:openshell-k8s-controller"]
+    workspace_provisioners: ["mtls:openshell-sandbox-controller"]
 EOF
 BASE=$(git merge-base HEAD upstream/main)
 helm install openshell deploy/helm/openshell -f target/gateway-values.yaml \
@@ -165,11 +165,11 @@ kubectl apply -f - <<'EOF'
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: openshell-k8s-controller
+  name: openshell-sandbox-controller
   namespace: openshell
 spec:
-  secretName: openshell-k8s-controller-tls
-  commonName: openshell-k8s-controller
+  secretName: openshell-sandbox-controller-tls
+  commonName: openshell-sandbox-controller
   subject:
     organizationalUnits: [openshell-user]
   privateKey:
@@ -180,7 +180,7 @@ spec:
     name: openshell-ca-issuer
     kind: Issuer
 EOF
-kubectl -n openshell wait --for=condition=Ready certificate/openshell-k8s-controller
+kubectl -n openshell wait --for=condition=Ready certificate/openshell-sandbox-controller
 ```
 
 Run the controller in its own namespace. If it ran in `agents`, deleting that
@@ -194,23 +194,23 @@ kubectl label namespace agents openshell.ai/workspace=agents
 kubectl create namespace openshell-controller
 CTRL=$(mktemp -d)
 for f in ca.crt tls.crt tls.key; do
-  kubectl -n openshell get secret openshell-k8s-controller-tls \
+  kubectl -n openshell get secret openshell-sandbox-controller-tls \
     -o "jsonpath={.data.${f//./\\.}}" | base64 -d > "$CTRL/$f"
 done
 kubectl -n openshell-controller create secret generic gateway-tls \
   --from-file="$CTRL/ca.crt" --from-file="$CTRL/tls.crt" --from-file="$CTRL/tls.key"
 rm -rf "$CTRL"
 
-IMAGE_TAG=demo tasks/scripts/build-k8s-controller-image.sh
-kind load docker-image openshell/k8s-controller:demo --name openshell
-helm install openshell-controller deploy/helm/openshell-k8s-controller \
+IMAGE_TAG=demo tasks/scripts/build-sandbox-controller-image.sh
+kind load docker-image openshell/sandbox-controller:demo --name openshell
+helm install openshell-controller deploy/helm/openshell-sandbox-controller \
   --namespace openshell-controller --wait \
-  --set image.repository=openshell/k8s-controller --set image.tag=demo \
+  --set image.repository=openshell/sandbox-controller --set image.tag=demo \
   --set image.pullPolicy=Never \
   --set gateway.url=https://openshell.openshell.svc:8080 \
   --set gateway.tls.secretName=gateway-tls \
   --set "secretsNamespaces={agents}"
-kubectl -n openshell-controller logs deployment/openshell-controller-openshell-k8s-controller
+kubectl -n openshell-controller logs deployment/openshell-controller-openshell-sandbox-controller
 ```
 
 The label opts namespace `agents` in and names its workspace, and
@@ -231,7 +231,7 @@ openshell -g k8s sandbox create --workspace agents --name cli-write-check --deta
 The gateway rejects it: "this workspace is managed by another identity".
 
 To see who manages the workspace, run `openshell -g k8s workspace get agents`.
-The `Managers` line shows `mtls:openshell-k8s-controller`.
+The `Managers` line shows `mtls:openshell-sandbox-controller`.
 
 ## Add a namespace
 
@@ -242,9 +242,9 @@ without such providers needs no RoleBinding:
 ```shell
 kubectl create namespace team-b
 kubectl label namespace team-b openshell.ai/workspace=team-b
-kubectl create rolebinding openshell-controller-openshell-k8s-controller-secrets -n team-b \
-  --clusterrole=openshell-controller-openshell-k8s-controller-openshell-controller-secrets \
-  --serviceaccount=openshell-controller:openshell-controller-openshell-k8s-controller
+kubectl create rolebinding openshell-controller-openshell-sandbox-controller-secrets -n team-b \
+  --clusterrole=openshell-controller-openshell-sandbox-controller-openshell-controller-secrets \
+  --serviceaccount=openshell-controller:openshell-controller-openshell-sandbox-controller
 ```
 
 Instead of `kubectl create rolebinding`, you can add the namespace to
@@ -463,7 +463,7 @@ Start with the resource's status and the controller log:
 
 ```shell
 kubectl -n agents get ossbx support-agent -o jsonpath='{.status.phase} {.status.reason}{"\n"}'
-kubectl -n openshell-controller logs deployment/openshell-controller-openshell-k8s-controller
+kubectl -n openshell-controller logs deployment/openshell-controller-openshell-sandbox-controller
 ```
 
 `Progressing` means the controller is retrying by itself. `Blocked` means you
@@ -488,7 +488,7 @@ need to act:
 A resource that reports `CreateReplayExhausted`, `DeleteReplayExhausted`,
 `NameCollision`, or `BindingChanged` won't delete by itself. Check the gateway
 sandbox before you remove its finalizer; see the
-[controller README](../../crates/openshell-k8s-controller/README.md).
+[controller README](../../crates/openshell-sandbox-controller/README.md).
 
 ## Clean up
 

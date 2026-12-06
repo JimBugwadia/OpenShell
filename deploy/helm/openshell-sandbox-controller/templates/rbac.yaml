@@ -2,7 +2,7 @@
 SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 SPDX-License-Identifier: Apache-2.0
 */ -}}
-{{- $fullname := include "openshell-k8s-controller.fullname" . }}
+{{- $fullname := include "openshell-sandbox-controller.fullname" . }}
 {{- $secretsRole := printf "%s-%s-secrets" $fullname .Release.Namespace }}
 {{- /*
 The OpenShell resources are granted through a ClusterRoleBinding, not a
@@ -18,7 +18,7 @@ kind: ClusterRole
 metadata:
   name: {{ $fullname }}-{{ .Release.Namespace }}
   labels:
-    {{- include "openshell-k8s-controller.labels" . | nindent 4 }}
+    {{- include "openshell-sandbox-controller.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
     resources: ["namespaces"]
@@ -41,10 +41,10 @@ kind: ClusterRoleBinding
 metadata:
   name: {{ $fullname }}-{{ .Release.Namespace }}
   labels:
-    {{- include "openshell-k8s-controller.labels" . | nindent 4 }}
+    {{- include "openshell-sandbox-controller.labels" . | nindent 4 }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "openshell-k8s-controller.serviceAccountName" . }}
+    name: {{ include "openshell-sandbox-controller.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -63,7 +63,7 @@ kind: ClusterRole
 metadata:
   name: {{ $secretsRole }}
   labels:
-    {{- include "openshell-k8s-controller.labels" . | nindent 4 }}
+    {{- include "openshell-sandbox-controller.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
     resources: ["secrets"]
@@ -81,10 +81,10 @@ metadata:
   name: {{ $fullname }}-secrets
   namespace: {{ . }}
   labels:
-    {{- include "openshell-k8s-controller.labels" $ | nindent 4 }}
+    {{- include "openshell-sandbox-controller.labels" $ | nindent 4 }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "openshell-k8s-controller.serviceAccountName" $ }}
+    name: {{ include "openshell-sandbox-controller.serviceAccountName" $ }}
     namespace: {{ $.Release.Namespace }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -99,7 +99,7 @@ metadata:
   name: {{ $fullname }}-leader-election
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "openshell-k8s-controller.labels" . | nindent 4 }}
+    {{- include "openshell-sandbox-controller.labels" . | nindent 4 }}
 rules:
   # Create can't be limited by name; the controller creates only its own Lease.
   - apiGroups: ["coordination.k8s.io"]
@@ -116,10 +116,10 @@ metadata:
   name: {{ $fullname }}-leader-election
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "openshell-k8s-controller.labels" . | nindent 4 }}
+    {{- include "openshell-sandbox-controller.labels" . | nindent 4 }}
 subjects:
   - kind: ServiceAccount
-    name: {{ include "openshell-k8s-controller.serviceAccountName" . }}
+    name: {{ include "openshell-sandbox-controller.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io

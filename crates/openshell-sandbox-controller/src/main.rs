@@ -28,7 +28,7 @@ use kube_runtime::{
     reflector::{ObjectRef, Store},
     watcher,
 };
-use openshell_k8s_controller::{
+use openshell_sandbox_controller::{
     ACTIVE_OBSERVATION_SECONDS, AVAILABLE_CONDITION, Binding, FINALIZER, Gateway, GatewayError,
     Missing, OpenShellSandbox, Outcome, Persistence, PersistenceError, RemoteSandbox,
     RestartPolicy, SETTLED_OBSERVATION_SECONDS, SandboxInputs, SandboxSpec, SandboxStatus,
@@ -2260,7 +2260,7 @@ mod tests {
     use std::{convert::Infallible, sync::Mutex as SyncMutex};
 
     use http_body_util::{BodyExt, Full};
-    use openshell_k8s_controller::{
+    use openshell_sandbox_controller::{
         SandboxSpec, TemplateRef,
         template::{TemplateSpec, TemplateStatus},
     };
@@ -2722,7 +2722,7 @@ mod tests {
             workload: Some(TemplateSpec {
                 image: "registry.example.com/agent:1".into(),
                 environment: [("MODE".to_owned(), "prod".to_owned())].into(),
-                resources: Some(openshell_k8s_controller::template::TemplateResources {
+                resources: Some(openshell_sandbox_controller::template::TemplateResources {
                     cpu: "2".into(),
                     memory: String::new(),
                 }),
@@ -2730,7 +2730,7 @@ mod tests {
             providers: vec!["nvidia".into()],
             command: vec!["python".into(), "/app/agent.py".into()],
             restart_policy: Some(RestartPolicy::OnFailure),
-            service_exposures: vec![openshell_k8s_controller::ServiceExposure {
+            service_exposures: vec![openshell_sandbox_controller::ServiceExposure {
                 service: "web".into(),
                 target_port: 8080,
                 authorization: Some(ServiceAuthorization::BearerPassthrough),

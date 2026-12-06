@@ -8512,7 +8512,7 @@ mod tests {
             .config
             .workspace_managers = std::collections::BTreeMap::from([(
             "agents".to_string(),
-            vec!["mtls:openshell-k8s-controller".to_string()],
+            vec!["mtls:openshell-sandbox-controller".to_string()],
         )]);
         crate::grpc::workspace::handle_create_workspace(
             &state,

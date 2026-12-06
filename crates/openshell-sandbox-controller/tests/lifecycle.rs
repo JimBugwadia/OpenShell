@@ -4,7 +4,7 @@
 use std::{collections::VecDeque, sync::Mutex};
 
 use async_trait::async_trait;
-use openshell_k8s_controller::{
+use openshell_sandbox_controller::{
     Applied, Binding, ConditionStatus, Gateway, GatewayError, Missing, Outcome, Persistence,
     PersistenceError, RemoteSandbox, SandboxInputs, SandboxSpec, SandboxStatus, TemplateRef,
     Update, advance, availability, crd, pending_updates, sync_conditions, template::rollout,
@@ -760,7 +760,7 @@ fn journals_without_create_may_exist_fail_closed() {
 
 #[test]
 fn settled_sandboxes_are_observed_rarely_and_changing_ones_promptly() {
-    use openshell_k8s_controller::{
+    use openshell_sandbox_controller::{
         ACTIVE_OBSERVATION_SECONDS, SETTLED_OBSERVATION_SECONDS, next_observation,
     };
     let within = |value: i64, base: i64| value >= base && value <= base + base / 10;
@@ -870,7 +870,7 @@ async fn sleeping_and_waking_keep_health_while_errors_block() {
 
 #[test]
 fn template_revisions_are_named_by_generation_within_the_gateway_limit() {
-    use openshell_k8s_controller::template::revision_name;
+    use openshell_sandbox_controller::template::revision_name;
     assert_eq!(
         revision_name("support-agent", 3).as_deref(),
         Some("support-agent-r3")
@@ -880,7 +880,7 @@ fn template_revisions_are_named_by_generation_within_the_gateway_limit() {
 
 #[test]
 fn template_status_reports_only_the_published_generation_as_ready() {
-    use openshell_k8s_controller::template::{TemplateStatus, apply_publish};
+    use openshell_sandbox_controller::template::{TemplateStatus, apply_publish};
     let mut status = TemplateStatus::default();
     apply_publish(&mut status, 1, "agent-r1", Ok(()), 10);
     assert_eq!(status.ready_revision(1), Some("agent-r1"));
@@ -910,7 +910,7 @@ fn template_status_reports_only_the_published_generation_as_ready() {
 
 #[test]
 fn template_crd_is_mutable_and_uses_the_ossbxt_short_name() {
-    use openshell_k8s_controller::template_crd;
+    use openshell_sandbox_controller::template_crd;
     let crd = template_crd().unwrap();
     assert_eq!(
         crd["spec"]["names"]["shortNames"],
@@ -928,13 +928,13 @@ fn template_crd_is_mutable_and_uses_the_ossbxt_short_name() {
 fn the_helm_chart_crds_are_current() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../deploy/helm/openshell-k8s-controller/files/crds.yaml"
+        "/../../deploy/helm/openshell-sandbox-controller/files/crds.yaml"
     );
     let file = std::fs::read_to_string(path).unwrap();
     let start = file.find("apiVersion:").unwrap();
     assert_eq!(
         &file[start..],
-        openshell_k8s_controller::crd_manifest().unwrap(),
+        openshell_sandbox_controller::crd_manifest().unwrap(),
         "regenerate files/crds.yaml with --print-crd"
     );
 }
@@ -1274,7 +1274,7 @@ async fn advance_sets_available_from_the_gateway_observation() {
 #[test]
 fn template_rollout_counts_updated_and_available_sandboxes() {
     let sandbox = |template: &str, revision: &str, available: bool| {
-        let mut sandbox = openshell_k8s_controller::OpenShellSandbox::new(
+        let mut sandbox = openshell_sandbox_controller::OpenShellSandbox::new(
             "agent",
             SandboxSpec {
                 template_ref: Some(TemplateRef {
@@ -1293,7 +1293,7 @@ fn template_rollout_counts_updated_and_available_sandboxes() {
             restart_count: u32::from(!available),
             ..remote(&status, "Ready")
         };
-        openshell_k8s_controller::sync_available(&mut status, &remote, NOW, MIN_READY);
+        openshell_sandbox_controller::sync_available(&mut status, &remote, NOW, MIN_READY);
         sandbox.status = Some(status);
         sandbox
     };

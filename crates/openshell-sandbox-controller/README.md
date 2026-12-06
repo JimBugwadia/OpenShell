@@ -7,15 +7,15 @@ It does not provision Kubernetes workloads directly. For a walkthrough, see the
 [Kubernetes sandbox CRD example](../../examples/kubernetes-sandbox-crd/README.md).
 
 ```shell
-cargo run -p openshell-k8s-controller -- --print-crd
-cargo run -p openshell-k8s-controller -- --gateway https://gateway.example:8080 \
+cargo run -p openshell-sandbox-controller -- --print-crd
+cargo run -p openshell-sandbox-controller -- --gateway https://gateway.example:8080 \
   --tls-ca ca.crt --tls-cert controller.crt --tls-key controller.key
 ```
 
 `--print-crd` works without Kubernetes or gateway connections. Install its output
 as a CRD before running the controller. Kubernetes 1.30 or newer is the minimum
 baseline. To run in the cluster, install the
-[Helm chart](../../deploy/helm/openshell-k8s-controller/README.md).
+[Helm chart](../../deploy/helm/openshell-sandbox-controller/README.md).
 
 ## Namespaces
 
@@ -392,9 +392,9 @@ raw credentials in the CR, or server ownership enforcement is implemented.
 ## Verification
 
 ```shell
-cargo fmt -p openshell-k8s-controller -- --check
-cargo test -p openshell-k8s-controller
-cargo clippy -p openshell-k8s-controller --all-targets -- -D warnings
+cargo fmt -p openshell-sandbox-controller -- --check
+cargo test -p openshell-sandbox-controller
+cargo clippy -p openshell-sandbox-controller --all-targets -- -D warnings
 ```
 
 Focused mock tests exercise durable lost-response recovery, request replay,

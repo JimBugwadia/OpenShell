@@ -12,16 +12,16 @@
 # binary links libgcc_s dynamically.
 #
 # Environment:
-#   COMPONENT              k8s-controller (default) or gateway
+#   COMPONENT              sandbox-controller (default) or gateway
 #   IMAGE_TAG              image tag (default: dev)
-#   K8S_CONTROLLER_BINARY  prebuilt linux controller binary to package instead
+#   SANDBOX_CONTROLLER_BINARY  prebuilt linux controller binary to package instead
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMAGE_TAG="${IMAGE_TAG:-dev}"
-COMPONENT="${COMPONENT:-k8s-controller}"
+COMPONENT="${COMPONENT:-sandbox-controller}"
 case "${COMPONENT}" in
-  k8s-controller) BINARY=openshell-k8s-controller BINARIES="${BINARY}" FEATURES="" SETUP=":" ;;
+  sandbox-controller) BINARY=openshell-sandbox-controller BINARIES="${BINARY}" FEATURES="" SETUP=":" ;;
   # The gateway image also carries the Docker and Podman driver binaries.
   # The gateway links the policy prover's Z3; build it from source, as
   # release builds do, which needs cmake.
@@ -43,13 +43,13 @@ esac
 STAGE="${ROOT}/deploy/docker/.build/prebuilt-binaries/${ARCH}"
 mkdir -p "${STAGE}"
 BASE_ARGS=()
-if [ -n "${K8S_CONTROLLER_BINARY:-}" ]; then
-  install -m 0755 "${K8S_CONTROLLER_BINARY}" "${STAGE}/${BINARY}"
-  BASE_ARGS=(--build-arg "K8S_CONTROLLER_BASE_IMAGE=${CC_BASE}")
+if [ -n "${SANDBOX_CONTROLLER_BINARY:-}" ]; then
+  install -m 0755 "${SANDBOX_CONTROLLER_BINARY}" "${STAGE}/${BINARY}"
+  BASE_ARGS=(--build-arg "SANDBOX_CONTROLLER_BASE_IMAGE=${CC_BASE}")
 elif command -v cargo-zigbuild >/dev/null 2>&1; then
   PREBUILT_ARCH="${ARCH}" "${ROOT}/tasks/scripts/stage-prebuilt-binaries.sh" "${COMPONENT}"
 else
-  BASE_ARGS=(--build-arg "K8S_CONTROLLER_BASE_IMAGE=${CC_BASE}")
+  BASE_ARGS=(--build-arg "SANDBOX_CONTROLLER_BASE_IMAGE=${CC_BASE}")
   toolchain="$(awk -F'"' '/^channel/ {print $2}' "${ROOT}/rust-toolchain.toml")"
   echo "Building ${BINARIES} for linux/${ARCH} in rust:${toolchain}-trixie..."
   packages="" outputs=""

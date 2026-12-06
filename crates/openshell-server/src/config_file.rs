@@ -3123,7 +3123,7 @@ allow_unauthenticated_users = true
         let tmp = write_tmp(
             r#"
 [openshell.gateway.workspace_managers]
-agents = ["mtls:openshell-k8s-controller", "oidc:ci-bot"]
+agents = ["mtls:openshell-sandbox-controller", "oidc:ci-bot"]
 sessions = ["mtls:sessions"]
 "#,
         );
@@ -3133,7 +3133,7 @@ sessions = ["mtls:sessions"]
             managers.get("agents").map(Vec::as_slice),
             Some(
                 &[
-                    "mtls:openshell-k8s-controller".to_string(),
+                    "mtls:openshell-sandbox-controller".to_string(),
                     "oidc:ci-bot".to_string()
                 ][..]
             )
@@ -3144,7 +3144,7 @@ sessions = ["mtls:sessions"]
     #[test]
     fn rejects_unqualified_or_empty_workspace_managers() {
         for value in [
-            r#"["openshell-k8s-controller"]"#,
+            r#"["openshell-sandbox-controller"]"#,
             r#"["mtls:"]"#,
             r#"["ldap:bot"]"#,
             "[]",
@@ -3159,14 +3159,14 @@ sessions = ["mtls:sessions"]
     #[test]
     fn parses_and_validates_workspace_provisioners() {
         let tmp = write_tmp(
-            "[openshell.gateway]\nworkspace_provisioners = [\"mtls:openshell-k8s-controller\"]\n",
+            "[openshell.gateway]\nworkspace_provisioners = [\"mtls:openshell-sandbox-controller\"]\n",
         );
         let file = load(tmp.path()).expect("valid provisioners parse");
         assert_eq!(
             file.openshell.gateway.workspace_provisioners,
-            Some(vec!["mtls:openshell-k8s-controller".to_string()])
+            Some(vec!["mtls:openshell-sandbox-controller".to_string()])
         );
-        for value in [r#"["openshell-k8s-controller"]"#, r#"["mtls:"]"#] {
+        for value in [r#"["openshell-sandbox-controller"]"#, r#"["mtls:"]"#] {
             let tmp = write_tmp(&format!(
                 "[openshell.gateway]\nworkspace_provisioners = {value}\n"
             ));

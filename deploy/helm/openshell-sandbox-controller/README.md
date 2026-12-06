@@ -42,11 +42,11 @@ The chart installs:
 
 2. List the certificate's identity in the gateway's `workspace_provisioners`,
    so the controller becomes the manager of each workspace it creates. For a
-   certificate with the common name `openshell-k8s-controller`:
+   certificate with the common name `openshell-sandbox-controller`:
 
    ```toml
    [openshell.gateway]
-   workspace_provisioners = ["mtls:openshell-k8s-controller"]
+   workspace_provisioners = ["mtls:openshell-sandbox-controller"]
    ```
 
 3. Install the release in its own namespace, not in a namespace it applies.
@@ -63,7 +63,7 @@ The chart installs:
 ## Install
 
 ```shell
-helm install openshell-controller deploy/helm/openshell-k8s-controller \
+helm install openshell-controller deploy/helm/openshell-sandbox-controller \
   --namespace openshell-controller \
   --set gateway.url=https://openshell.openshell.svc:8080 \
   --set gateway.tls.secretName=openshell-controller-tls \
@@ -77,9 +77,9 @@ its Secrets:
 
 ```shell
 kubectl label namespace agents openshell.ai/workspace=agents
-kubectl create rolebinding openshell-controller-openshell-k8s-controller-secrets -n agents \
-  --clusterrole=openshell-controller-openshell-k8s-controller-openshell-controller-secrets \
-  --serviceaccount=openshell-controller:openshell-controller-openshell-k8s-controller
+kubectl create rolebinding openshell-controller-openshell-sandbox-controller-secrets -n agents \
+  --clusterrole=openshell-controller-openshell-sandbox-controller-openshell-controller-secrets \
+  --serviceaccount=openshell-controller:openshell-controller-openshell-sandbox-controller
 ```
 
 Instead of the `kubectl create rolebinding` command, you can add the namespace
@@ -104,7 +104,7 @@ The pod is ready unless the controller lacks permissions or can't reach the
 gateway. To see why it isn't, read `/readyz`:
 
 ```shell
-kubectl -n openshell-controller port-forward deploy/openshell-controller-openshell-k8s-controller 8081 &
+kubectl -n openshell-controller port-forward deploy/openshell-controller-openshell-sandbox-controller 8081 &
 curl -s localhost:8081/readyz
 ```
 
@@ -141,7 +141,7 @@ again.
 | `settledObservationSeconds` | `120` | Seconds between checks of a sandbox that isn't changing, from 30 to 86400. |
 | `crds.install` | `true` | Install the CRDs. Set `false` in every release but one. |
 | `userRoles.create` | `true` | Create the ClusterRoles for people. Set `false` in every release but one. |
-| `image.repository` | `quay.io/ai-openshell/k8s-controller` | Controller image. |
+| `image.repository` | `quay.io/ai-openshell/sandbox-controller` | Controller image. |
 | `image.tag` | chart `appVersion` | Image tag. |
 | `hostAliases` | `[]` | Extra `/etc/hosts` entries, to reach a gateway that cluster DNS doesn't resolve. |
 
@@ -150,7 +150,7 @@ scheduling values.
 
 ## Test
 
-`tasks/scripts/test-k8s-controller-helm.sh` installs the chart in a kind
+`tasks/scripts/test-sandbox-controller-helm.sh` installs the chart in a kind
 cluster against a gateway built from the checkout, then tests leader failover,
 credential rotation, and uninstall.
 
@@ -158,7 +158,7 @@ After you change the CRD types, regenerate `files/crds.yaml`; a controller
 test fails while it's out of date:
 
 ```shell
-{ sed -n '1,5p' deploy/helm/openshell-k8s-controller/files/crds.yaml
-  cargo run -q -p openshell-k8s-controller -- --print-crd
-} > crds.yaml.new && mv crds.yaml.new deploy/helm/openshell-k8s-controller/files/crds.yaml
+{ sed -n '1,5p' deploy/helm/openshell-sandbox-controller/files/crds.yaml
+  cargo run -q -p openshell-sandbox-controller -- --print-crd
+} > crds.yaml.new && mv crds.yaml.new deploy/helm/openshell-sandbox-controller/files/crds.yaml
 ```

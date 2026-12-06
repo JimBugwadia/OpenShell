@@ -307,10 +307,10 @@ enable_sandbox_updates = false
 
 # Per workspace, the identities allowed to create and change sandboxes, workload
 # templates, and providers. Omit a workspace to allow any authorized caller.
-# workspace_managers = { agents = ["mtls:openshell-k8s-controller"] }
+# workspace_managers = { agents = ["mtls:openshell-sandbox-controller"] }
 
 # Identities that become the manager of each workspace they create.
-# workspace_provisioners = ["mtls:openshell-k8s-controller"]
+# workspace_provisioners = ["mtls:openshell-sandbox-controller"]
 
 # Activate only after every gateway that can serve traffic supports workspace secrets.
 enable_workspace_secrets = false
@@ -755,7 +755,7 @@ This setting is experimental and supports the Kubernetes controller.
 
 ```toml
 [openshell.gateway.workspace_managers]
-agents = ["mtls:openshell-k8s-controller"]
+agents = ["mtls:openshell-sandbox-controller"]
 ```
 
 To see a workspace's managers, run `openshell workspace get <name>`. The
@@ -768,7 +768,7 @@ namespace that opts in:
 
 ```toml
 [openshell.gateway]
-workspace_provisioners = ["mtls:openshell-k8s-controller"]
+workspace_provisioners = ["mtls:openshell-sandbox-controller"]
 ```
 
 The gateway records the provisioner on the workspace when it creates it, and

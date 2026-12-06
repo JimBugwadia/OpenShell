@@ -7,7 +7,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use openshell_k8s_controller::{
+use openshell_sandbox_controller::{
     ConditionStatus, GatewayError,
     provider::{
         CredentialSource, Desired, MaterialSource, ProviderGateway, ProviderSpec, ProviderStatus,

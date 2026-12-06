@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Installs the openshell-k8s-controller Helm chart in a throwaway kind cluster
+# Installs the openshell-sandbox-controller Helm chart in a throwaway kind cluster
 # and tests it against a gateway built from this checkout:
 #   1. The chart installs the CRDs and, with replicaCount=2, two replicas in
 #      their own namespace; exactly one holds the leader Lease. Namespace
@@ -16,12 +16,12 @@
 #   5. Deleting the resources removes them from the gateway, and uninstalling
 #      the release keeps the CRDs.
 #
-# Docker must be running. build-k8s-controller-image.sh builds the image.
+# Docker must be running. build-sandbox-controller-image.sh builds the image.
 #
 # Environment:
 #   HELM_TEST_PORT        gateway port (default: 18293)
 #   HELM_TEST_CLUSTER     kind cluster name (default: openshell-controller-helm)
-#   K8S_CONTROLLER_BINARY prebuilt linux controller binary to package
+#   SANDBOX_CONTROLLER_BINARY prebuilt linux controller binary to package
 #   HELM_TEST_KEEP=1      keep the cluster and gateway state afterward
 set -euo pipefail
 
@@ -32,10 +32,10 @@ NAMESPACE=agents
 WORKSPACE=agents
 CONTROLLER_NAMESPACE=openshell-controller
 RELEASE=controller
-FULLNAME="${RELEASE}-openshell-k8s-controller"
+FULLNAME="${RELEASE}-openshell-sandbox-controller"
 GW_NAME=helm-test
 IMAGE_TAG=helm-test
-IMAGE="openshell/k8s-controller:${IMAGE_TAG}"
+IMAGE="openshell/sandbox-controller:${IMAGE_TAG}"
 TEMPLATE_IMAGE="${HELM_TEST_IMAGE:-nvcr.io/nvidia/base/ubuntu:24.04}"
 SUPERVISOR_IMAGE="${OPENSHELL_SUPERVISOR_IMAGE:-ghcr.io/nvidia/openshell/supervisor:0.1.6}"
 SANDBOX_RUNTIME_IMAGE="${OPENSHELL_SANDBOX_RUNTIME_IMAGE:-ghcr.io/nvidia/openshell/sandbox:0.1.6}"
@@ -131,20 +131,20 @@ set_tls_secret() {
 step "Build the gateway, the CLI, and the controller image"
 cargo build -q --locked -p openshell-gateway --bin openshell-gateway -p openshell-cli \
   --manifest-path "${ROOT}/Cargo.toml"
-IMAGE_TAG="${IMAGE_TAG}" bash "${ROOT}/tasks/scripts/build-k8s-controller-image.sh" >/dev/null
+IMAGE_TAG="${IMAGE_TAG}" bash "${ROOT}/tasks/scripts/build-sandbox-controller-image.sh" >/dev/null
 pass "built ${IMAGE}"
 
 step "Start a gateway whose workspace ${WORKSPACE} is managed by the controller identity"
 XDG_CONFIG_HOME="${STATE}/certgen-config" "${GATEWAY_BIN}" generate-certs --output-dir "${STATE}/pki" \
   --server-san 127.0.0.1 --server-san localhost --server-san host.docker.internal >/dev/null
 CLI_MTLS="${STATE}/cli-controller/openshell/gateways/${GW_NAME}/mtls"
-issue_client_cert "${CLI_MTLS}" "/CN=openshell-k8s-controller/OU=openshell-user"
+issue_client_cert "${CLI_MTLS}" "/CN=openshell-sandbox-controller/OU=openshell-user"
 cat >"${STATE}/cli-controller/openshell/gateways/${GW_NAME}/metadata.json" <<JSON
 {"name": "${GW_NAME}", "gateway_endpoint": "https://127.0.0.1:${PORT}", "is_remote": false, "gateway_port": ${PORT}, "auth_mode": "mtls"}
 JSON
 # The pods get their own certificates, so rotating them never touches the CLI's.
-issue_client_cert "${STATE}/controller-1" "/CN=openshell-k8s-controller/OU=openshell-user"
-issue_client_cert "${STATE}/controller-2" "/CN=openshell-k8s-controller/OU=openshell-user"
+issue_client_cert "${STATE}/controller-1" "/CN=openshell-sandbox-controller/OU=openshell-user"
+issue_client_cert "${STATE}/controller-2" "/CN=openshell-sandbox-controller/OU=openshell-user"
 issue_client_cert "${STATE}/other" "/CN=openshell-cli/OU=openshell-user"
 cat >"${STATE}/gateway.toml" <<TOML
 [openshell]
@@ -156,7 +156,7 @@ compute_driver = "docker"
 guest_tls_ca = "${STATE}/pki/ca.crt"
 
 [openshell.gateway.workspace_managers]
-${WORKSPACE} = ["mtls:openshell-k8s-controller"]
+${WORKSPACE} = ["mtls:openshell-sandbox-controller"]
 
 [openshell.gateway.gateway_jwt]
 signing_key_path = "${STATE}/pki/jwt/signing.pem"
@@ -189,9 +189,9 @@ kind load docker-image "${IMAGE}" --name "${CLUSTER}" >/dev/null
 kctl create namespace "${NAMESPACE}" >/dev/null
 kctl create namespace "${CONTROLLER_NAMESPACE}" >/dev/null
 set_tls_secret "${STATE}/controller-1"
-helm --kubeconfig "${KCFG}" install "${RELEASE}" "${ROOT}/deploy/helm/openshell-k8s-controller" \
+helm --kubeconfig "${KCFG}" install "${RELEASE}" "${ROOT}/deploy/helm/openshell-sandbox-controller" \
   -n "${CONTROLLER_NAMESPACE}" --wait --timeout 120s \
-  --set image.repository=openshell/k8s-controller --set image.tag="${IMAGE_TAG}" \
+  --set image.repository=openshell/sandbox-controller --set image.tag="${IMAGE_TAG}" \
   --set image.pullPolicy=Never \
   --set gateway.url="https://host.docker.internal:${PORT}" \
   --set "secretsNamespaces={${NAMESPACE}}" \

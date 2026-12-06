@@ -12,7 +12,7 @@ ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 source "${SCRIPT_DIR}/build-env.sh"
 
 usage() {
-  echo "Usage: stage-prebuilt-binaries.sh <gateway|sandbox|supervisor|supervisor-output|k8s-controller|all>" >&2
+  echo "Usage: stage-prebuilt-binaries.sh <gateway|sandbox|supervisor|supervisor-output|sandbox-controller|all>" >&2
 }
 
 normalize_arch() {
@@ -94,8 +94,8 @@ components_for_target() {
     supervisor|supervisor-output)
       echo "supervisor"
       ;;
-    k8s-controller)
-      echo "k8s-controller"
+    sandbox-controller)
+      echo "sandbox-controller"
       ;;
     all)
       echo "gateway driver-docker driver-podman sandbox supervisor"
@@ -134,9 +134,9 @@ resolve_component() {
       binary=openshell-supervisor
       target_libc=gnu
       ;;
-    k8s-controller)
-      crate=openshell-k8s-controller
-      binary=openshell-k8s-controller
+    sandbox-controller)
+      crate=openshell-sandbox-controller
+      binary=openshell-sandbox-controller
       target_libc=gnu
       ;;
     *)

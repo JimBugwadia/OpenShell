@@ -378,7 +378,7 @@ mod tests {
 
     fn managed() -> WorkspaceManagers {
         WorkspaceManagers::new(
-            lists(&[("agents", &["mtls:k8s-controller"])]),
+            lists(&[("agents", &["mtls:sandbox-controller"])]),
             "openshell-admin",
         )
     }
@@ -395,26 +395,26 @@ mod tests {
     fn only_listed_identities_provision_in_a_listed_workspace() {
         let managers = managed();
         assert!(managers.is_enforced("agents"));
-        assert!(managers.permits_changes(&mtls_user("k8s-controller", &[]), "agents"));
+        assert!(managers.permits_changes(&mtls_user("sandbox-controller", &[]), "agents"));
         assert!(!managers.permits_changes(&mtls_user("cli", &[]), "agents"));
         // A workspace's manager has no special standing in another workspace.
         let other = WorkspaceManagers::new(
             lists(&[
-                ("agents", &["mtls:k8s-controller"]),
+                ("agents", &["mtls:sandbox-controller"]),
                 ("sessions", &["mtls:sessions"]),
             ]),
             "",
         );
-        assert!(!other.permits_changes(&mtls_user("k8s-controller", &[]), "sessions"));
+        assert!(!other.permits_changes(&mtls_user("sandbox-controller", &[]), "sessions"));
     }
 
     #[test]
     fn identities_are_qualified_by_provider() {
         // An OIDC subject that matches the certificate CN is a different identity.
-        assert!(!managed().permits_changes(&user("k8s-controller"), "agents"));
+        assert!(!managed().permits_changes(&user("sandbox-controller"), "agents"));
         assert_eq!(
-            manager_id(&user("k8s-controller")).as_deref(),
-            Some("oidc:k8s-controller")
+            manager_id(&user("sandbox-controller")).as_deref(),
+            Some("oidc:sandbox-controller")
         );
     }
 
@@ -442,7 +442,7 @@ mod tests {
     fn administrators_keep_emergency_stop_and_delete_only() {
         let managers = managed();
         let admin = mtls_user("oncall", &["openshell-admin"]);
-        let recorded = Some("mtls:k8s-controller");
+        let recorded = Some("mtls:sandbox-controller");
         assert!(managers.permits_object(&admin, "agents", recorded, true));
         assert!(!managers.permits_object(&admin, "agents", recorded, false));
         assert!(!managers.permits_changes(&admin, "agents"));
@@ -452,9 +452,9 @@ mod tests {
 
     #[test]
     fn unset_admin_role_grants_no_emergency_access() {
-        let managers = WorkspaceManagers::new(lists(&[("agents", &["mtls:k8s-controller"])]), "");
+        let managers = WorkspaceManagers::new(lists(&[("agents", &["mtls:sandbox-controller"])]), "");
         let admin = mtls_user("cli", &["openshell-admin"]);
-        assert!(!managers.permits_object(&admin, "agents", Some("mtls:k8s-controller"), true));
+        assert!(!managers.permits_object(&admin, "agents", Some("mtls:sandbox-controller"), true));
     }
 
     #[test]

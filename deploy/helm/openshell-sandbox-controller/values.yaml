@@ -8,7 +8,7 @@ fullnameOverride: ""
 
 image:
   # -- Controller image repository.
-  repository: quay.io/ai-openshell/k8s-controller
+  repository: quay.io/ai-openshell/sandbox-controller
   # -- Image tag. Defaults to the chart appVersion.
   tag: ""
   # -- Image pull policy.

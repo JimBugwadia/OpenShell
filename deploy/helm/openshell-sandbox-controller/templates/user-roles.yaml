@@ -11,7 +11,7 @@ kind: ClusterRole
 metadata:
   name: openshell-sandbox-platform
   labels:
-    {{- include "openshell-k8s-controller.labels" . | nindent 4 }}
+    {{- include "openshell-sandbox-controller.labels" . | nindent 4 }}
 rules:
   - apiGroups: ["openshell.ai"]
     resources: ["openshellsandboxtemplates", "openshellproviders"]
@@ -33,7 +33,7 @@ kind: ClusterRole
 metadata:
   name: openshell-sandbox-developer
   labels:
-    {{- include "openshell-k8s-controller.labels" . | nindent 4 }}
+    {{- include "openshell-sandbox-controller.labels" . | nindent 4 }}
 rules:
   - apiGroups: ["openshell.ai"]
     resources: ["openshellsandboxes"]

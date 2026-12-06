@@ -57,14 +57,14 @@ CHART_REPO="${E2E_CHART_REPO:-oci://quay.io/ai-openshell/charts}"
 CILIUM_VERSION="${E2E_CILIUM_VERSION:-1.18.1}"
 AGENT_SANDBOX_VERSION="${E2E_AGENT_SANDBOX_VERSION:-v1.0.12}"
 CERT_MANAGER_VERSION="${E2E_CERT_MANAGER_VERSION:-v1.18.2}"
-CONTROLLER_IDENTITY=openshell-k8s-controller
+CONTROLLER_IDENTITY=openshell-sandbox-controller
 ARGOCD_VERSION="${E2E_ARGOCD_VERSION:-v3.1.8}"
 CLI="${OPENSHELL_CLI:-openshell}"
 GW=kind
 NAMESPACE=agents
 CONTROLLER_NAMESPACE=openshell-controller
 RELEASE=openshell-controller
-DEPLOYMENT="${RELEASE}-openshell-k8s-controller"
+DEPLOYMENT="${RELEASE}-openshell-sandbox-controller"
 export KUBECONFIG="${ROOT}/target/${CLUSTER}.kubeconfig"
 
 bold=$'\033[1m'; green=$'\033[32m'; red=$'\033[31m'; dim=$'\033[2m'; reset=$'\033[0m'
@@ -157,7 +157,7 @@ else
   upstream_tag="${E2E_UPSTREAM_IMAGE_TAG:-$(git -C "${ROOT}" merge-base HEAD upstream/main 2>/dev/null || true)}"
   [ -n "${upstream_tag}" ] \
     || fail "can't find the upstream base commit; add remote upstream or set E2E_UPSTREAM_IMAGE_TAG"
-  run env COMPONENT=gateway IMAGE_TAG=demo bash "${ROOT}/tasks/scripts/build-k8s-controller-image.sh" \
+  run env COMPONENT=gateway IMAGE_TAG=demo bash "${ROOT}/tasks/scripts/build-sandbox-controller-image.sh" \
     >"${STATE}/gateway-build.log" 2>&1 \
     || { tail -20 "${STATE}/gateway-build.log" >&2; fail "gateway image build failed"; }
   run kind load docker-image openshell/gateway:demo --name "${CLUSTER}" >/dev/null
@@ -189,13 +189,13 @@ pass "gateway $(awk '/Version:/ {print $2}' <<<"${status}") is Connected through
 
 step "3. Install the controller in ${CONTROLLER_NAMESPACE} and opt in namespace ${NAMESPACE}"
 if [ -n "${RELEASE_VERSION}" ]; then
-  controller_chart=("${CHART_REPO}/openshell-k8s-controller" --version "${RELEASE_VERSION}")
+  controller_chart=("${CHART_REPO}/openshell-sandbox-controller" --version "${RELEASE_VERSION}")
 else
-  run env IMAGE_TAG=demo bash "${ROOT}/tasks/scripts/build-k8s-controller-image.sh" >"${STATE}/image-build.log" 2>&1 \
+  run env IMAGE_TAG=demo bash "${ROOT}/tasks/scripts/build-sandbox-controller-image.sh" >"${STATE}/image-build.log" 2>&1 \
     || { tail -20 "${STATE}/image-build.log" >&2; fail "controller image build failed"; }
-  run kind load docker-image openshell/k8s-controller:demo --name "${CLUSTER}" >/dev/null
-  controller_chart=("${ROOT}/deploy/helm/openshell-k8s-controller"
-    --set image.repository=openshell/k8s-controller --set image.tag=demo --set image.pullPolicy=Never)
+  run kind load docker-image openshell/sandbox-controller:demo --name "${CLUSTER}" >/dev/null
+  controller_chart=("${ROOT}/deploy/helm/openshell-sandbox-controller"
+    --set image.repository=openshell/sandbox-controller --set image.tag=demo --set image.pullPolicy=Never)
 fi
 # The gateway chart's CA issuer signs the controller's certificate. The OU is
 # the role that the chart's client certificate also carries.

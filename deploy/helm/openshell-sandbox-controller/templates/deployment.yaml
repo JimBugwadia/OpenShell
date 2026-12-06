@@ -2,24 +2,24 @@
 SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 SPDX-License-Identifier: Apache-2.0
 */ -}}
-{{- include "openshell-k8s-controller.validate" . }}
-{{- $fullname := include "openshell-k8s-controller.fullname" . }}
+{{- include "openshell-sandbox-controller.validate" . }}
+{{- $fullname := include "openshell-sandbox-controller.fullname" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ $fullname }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "openshell-k8s-controller.labels" . | nindent 4 }}
+    {{- include "openshell-sandbox-controller.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:
     matchLabels:
-      {{- include "openshell-k8s-controller.selectorLabels" . | nindent 6 }}
+      {{- include "openshell-sandbox-controller.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "openshell-k8s-controller.selectorLabels" . | nindent 8 }}
+        {{- include "openshell-sandbox-controller.selectorLabels" . | nindent 8 }}
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -28,7 +28,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
-      serviceAccountName: {{ include "openshell-k8s-controller.serviceAccountName" . }}
+      serviceAccountName: {{ include "openshell-sandbox-controller.serviceAccountName" . }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

@@ -12,7 +12,7 @@ kind: ValidatingAdmissionPolicy
 metadata:
   name: openshell-namespace-opt-in
   labels:
-    {{- include "openshell-k8s-controller.labels" . | nindent 4 }}
+    {{- include "openshell-sandbox-controller.labels" . | nindent 4 }}
 spec:
   failurePolicy: Fail
   matchConstraints:
@@ -42,7 +42,7 @@ kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: openshell-namespace-opt-in
   labels:
-    {{- include "openshell-k8s-controller.labels" . | nindent 4 }}
+    {{- include "openshell-sandbox-controller.labels" . | nindent 4 }}
 spec:
   policyName: openshell-namespace-opt-in
   validationActions: ["Deny"]

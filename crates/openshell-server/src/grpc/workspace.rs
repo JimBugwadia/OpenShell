@@ -803,7 +803,7 @@ mod tests {
             .config
             .workspace_managers = std::collections::BTreeMap::from([(
             "agents".to_string(),
-            vec!["mtls:openshell-k8s-controller".to_string()],
+            vec!["mtls:openshell-sandbox-controller".to_string()],
         )]);
         let created = handle_create_workspace(
             &state,
@@ -818,7 +818,7 @@ mod tests {
         .into_inner()
         .workspace
         .unwrap();
-        let expected = vec!["mtls:openshell-k8s-controller".to_string()];
+        let expected = vec!["mtls:openshell-sandbox-controller".to_string()];
         assert_eq!(created.status.unwrap().managers, expected);
 
         let managers = |name: &str| {

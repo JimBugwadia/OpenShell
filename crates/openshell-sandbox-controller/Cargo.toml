@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [package]
-name = "openshell-k8s-controller"
+name = "openshell-sandbox-controller"
 description = "Experimental namespaced Sandbox CRD gateway controller"
 version.workspace = true
 edition.workspace = true
