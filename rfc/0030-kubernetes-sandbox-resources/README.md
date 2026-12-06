@@ -120,12 +120,19 @@ graph LR
 - **It uses only the public API.** It calls the same gRPC methods as the CLI
   and has no access to the gateway database or the compute driver.
 - **It has its own identity.** It authenticates to the gateway with its own
-  mTLS client certificate, `CN=openshell-k8s-controller`. Its Kubernetes
+  mTLS client certificate, `CN=openshell-sandbox-controller`. Its Kubernetes
   ServiceAccount is used only for the Kubernetes API.
-- **It runs separately from the gateway.** It's a Rust Deployment with
+- **It runs separately from the gateway.** It's a Deployment with
   Lease-based leader election, in its own Helm chart. It can run in the
-  gateway's cluster or another one, and you upgrade it separately. It uses the
-  gateway's policy parser to validate policy.
+  gateway's cluster or another one, and you upgrade it separately.
+- **It lives in its own repository.** The controller is named
+  `openshell-sandbox-controller` and is written in Go with controller-runtime
+  and the published [Go SDK](https://github.com/ai-openshell/sdk-go), in a new
+  `ai-openshell/kubernetes-controllers` repository. A gateway operator,
+  proposed in <https://github.com/ai-openshell/openshell/issues/5847>, can
+  later share that repository. The compute driver and the gateway's Helm
+  chart stay in the core repository. The controller validates policy with a
+  gateway RPC, so it doesn't need the gateway's Rust code.
 
 ### Resources
 
@@ -258,19 +265,19 @@ Two gateway settings control who can change a workspace's objects:
 ```toml
 [openshell.gateway]
 # Identities that become the manager of each workspace they create.
-workspace_provisioners = ["mtls:openshell-k8s-controller"]
+workspace_provisioners = ["mtls:openshell-sandbox-controller"]
 
 [openshell.gateway.workspace_managers]
 # Per workspace, the identities allowed to change its sandboxes, templates,
 # and providers.
-agents = ["mtls:openshell-k8s-controller"]
+agents = ["mtls:openshell-sandbox-controller"]
 ```
 
 Each identity has the form `<provider>:<subject>`, which the gateway's
 authentication already uses. The subject is the client certificate CN for
 `mtls` and the token's `sub` claim for `oidc`. So
-`mtls:openshell-k8s-controller` is a caller with a client certificate, issued
-by the gateway's CA, whose CN is `openshell-k8s-controller`. It isn't a
+`mtls:openshell-sandbox-controller` is a caller with a client certificate, issued
+by the gateway's CA, whose CN is `openshell-sandbox-controller`. It isn't a
 Kubernetes ServiceAccount; see [Open questions](#open-questions).
 
 In a managed workspace, only its managers can `create`, `delete`, `stop`,
@@ -419,14 +426,15 @@ follow once that RFC lands.
 
 ### Packaging and operations
 
-The controller ships as a container image and a Helm chart. The chart installs
+The controller ships as a container image and a Helm chart from the
+`ai-openshell/kubernetes-controllers` repository. The chart installs
 the CRDs, which it keeps on uninstall, the controller's RBAC, optional
 ClusterRoles for platform engineers and developers, the admission policy, and
 a Deployment with leader election and a readiness probe. The controller
 reloads rotated gateway credentials without a restart.
 
 ```shell
-helm install openshell-controller deploy/helm/openshell-k8s-controller \
+helm install openshell-controller charts/openshell-sandbox-controller \
   --namespace openshell-controller --create-namespace \
   --set gateway.url=https://openshell.openshell.svc:8080 \
   --set gateway.tls.secretName=openshell-controller-tls \
@@ -443,25 +451,47 @@ without changing behavior for existing users. A working implementation, with
 tests and docs, is on
 [`feat/6073-k8s-sandbox-crd/JimBugwadia`](https://github.com/JimBugwadia/OpenShell/tree/feat/6073-k8s-sandbox-crd/JimBugwadia).
 
-1. **Gateway.** Add `workspace_managers`, `workspace_provisioners`, the
-   `managers` field on `Workspace`, and `expected_sandbox_id` on
-   `DeleteSandboxRequest`. Enforce managers for sandboxes, templates, and
-   providers. Document the settings in the gateway configuration reference as
-   experimental. Test that only managers can change a managed workspace and
-   that other workspaces are unaffected.
-2. **Controller.** Add `crates/openshell-k8s-controller` with the three
-   resources, the request journal, namespace opt-in, Secret handling, status
-   streams, the `Available` condition, template rollout status, leader
-   election, and credential reload. Test reconciliation against a mock
-   gateway, including lost responses, restarts, rejected changes, and
-   deletion.
-3. **Packaging.** Add the controller image and the
-   `deploy/helm/openshell-k8s-controller` chart, with Helm tests for install,
+The prototype is written in Rust in the core repository. It defines the
+behavior and tests that the Go controller must match.
+
+1. **Gateway.** In the core repository, add `workspace_managers`,
+   `workspace_provisioners`, the `managers` field on `Workspace`, and
+   `expected_sandbox_id` on `DeleteSandboxRequest`. Enforce managers for
+   sandboxes, templates, and providers. Add an RPC that validates a sandbox
+   policy without applying it. Document the settings in the gateway
+   configuration reference as experimental. Test that only managers can
+   change a managed workspace and that other workspaces are unaffected.
+2. **Repository.** Create `ai-openshell/kubernetes-controllers` as one Go
+   module:
+
+   ```text
+   kubernetes-controllers/
+   ├── api/                      CRD types, one package for each API group
+   ├── cmd/
+   │   └── sandbox-controller/
+   ├── internal/
+   │   └── sandbox/
+   ├── charts/
+   │   └── openshell-sandbox-controller/
+   └── test/e2e/
+   ```
+
+   A gateway operator would add `cmd/gateway-operator/`, `internal/gateway/`,
+   and its own chart. A lint rule blocks imports between components. A tag
+   with a component prefix, such as `sandbox-controller/v0.1.0`, publishes
+   only that component's image and chart, so components release separately.
+3. **Controller.** Port the three resources, the request journal, namespace
+   opt-in, Secret handling, status streams, the `Available` condition,
+   template rollout status, leader election, and credential reload. Test
+   reconciliation against a mock gateway, including lost responses,
+   restarts, rejected changes, and deletion.
+4. **Packaging.** Add the controller image and the
+   `charts/openshell-sandbox-controller` chart, with Helm tests for install,
    leader failover, credential rotation, namespace opt-in, and readiness.
-4. **Docs.** Add a Kubernetes sandbox resources page, image requirements, a
-   walkthrough under `examples/`, the chart README, and rows in the
-   `debug-openshell-cluster` skill.
-5. **End-to-end tests.** Run the full stack in a kind cluster with a network
+5. **Docs.** Add a Kubernetes sandbox resources page to the core docs, image
+   requirements, a walkthrough and the chart README in the new repository,
+   and rows in the `debug-openshell-cluster` skill.
+6. **End-to-end tests.** Run the full stack in a kind cluster with a network
    plugin that enforces NetworkPolicy, such as Cilium. Check that the
    sandbox's workload pod can't connect out directly, that deleting a
    namespace removes its gateway objects, and that Argo CD reports sync,
@@ -526,8 +556,10 @@ numbers in [Risks](#risks).
   such as an invalid policy, appear as conditions rather than `kubectl apply`
   failures. The CRD schema and CEL rules catch structural errors at
   admission.
-- **More to maintain.** The project takes on a controller, a chart, and a
-  Kubernetes API with compatibility commitments once it leaves alpha.
+- **More to maintain.** The project takes on a controller, a chart, a second
+  repository in Go, and a Kubernetes API with compatibility commitments once
+  it leaves alpha. The controller uses only the published Go SDK, so a gateway
+  API change reaches it through an SDK release.
 
 ## Alternatives
 
@@ -547,6 +579,16 @@ The Kubernetes driver already creates these objects, but they describe pods,
 the driver owns them, and they exist only on the Kubernetes driver. They can't
 hold policy, providers, or templates, and editing them would bypass the
 gateway.
+
+### The controller in Rust, in the core repository
+
+The prototype takes this approach. Building the controller with the gateway
+catches API changes in one CI run and reuses the gateway's policy parser. But
+the controller and a gateway operator should release separately from the
+gateway, and the Rust crates aren't published, so a separate Rust repository
+would pin git dependencies on the core repository. The Go SDK is published
+and versioned, and Go with controller-runtime is the usual toolchain for
+Kubernetes controllers and operators.
 
 ### Running the CLI from CI, or doing nothing
 
@@ -585,7 +627,7 @@ can take over retries from the controller without changing the resources.
 - Should the controller authenticate with its Kubernetes ServiceAccount
   instead of a client certificate? The gateway would verify the token with the
   TokenReview API and accept identities such as
-  `k8s:system:serviceaccount:openshell-controller:openshell-k8s-controller` in
+  `k8s:system:serviceaccount:openshell-controller:openshell-sandbox-controller` in
   `workspace_managers`. This works only when the gateway runs in the same
   cluster.
 - Should a session service and the controller be able to manage the same
