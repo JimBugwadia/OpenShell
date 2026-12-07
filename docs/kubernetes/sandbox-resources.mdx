@@ -11,7 +11,10 @@ position: 8
 The OpenShell Kubernetes controller lets you manage sandboxes, templates, and
 providers as Kubernetes resources. You can create and change them with kubectl,
 or deliver them from Git with Argo CD or Flux. The controller calls the
-gateway's public API, the same API that the CLI uses.
+gateway's public API, the same API that the CLI uses. The controller lives
+in the
+[ai-openshell/kubernetes-controllers](https://github.com/ai-openshell/kubernetes-controllers)
+repository.
 
 <Warning>
 The controller and its resources are experimental. Fields in
@@ -119,11 +122,12 @@ reloads the files without a restart.
 
 ### Install the Chart
 
-Install the chart from `deploy/helm/openshell-sandbox-controller` in the
-OpenShell repository:
+Install the `openshell-sandbox-controller` chart that the
+kubernetes-controllers repository publishes:
 
 ```shell
-helm install openshell-controller deploy/helm/openshell-sandbox-controller \
+helm install openshell-controller \
+  oci://ghcr.io/ai-openshell/kubernetes-controllers/charts/openshell-sandbox-controller \
   --namespace openshell-controller --wait \
   --set gateway.url=https://openshell.openshell.svc:8080 \
   --set gateway.tls.secretName=gateway-tls \
@@ -133,7 +137,7 @@ helm install openshell-controller deploy/helm/openshell-sandbox-controller \
 The chart installs the CRDs, RBAC, an admission policy, and a Deployment with
 leader election. It can also create ClusterRoles for platform engineers and
 developers, which you bind in each namespace. For every value, see the
-[chart README](https://github.com/ai-openshell/openshell/tree/main/deploy/helm/openshell-sandbox-controller).
+[chart README](https://github.com/ai-openshell/kubernetes-controllers/tree/main/charts/openshell-sandbox-controller).
 
 ### Add a Namespace
 

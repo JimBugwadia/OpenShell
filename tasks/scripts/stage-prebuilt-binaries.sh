@@ -12,7 +12,7 @@ ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 source "${SCRIPT_DIR}/build-env.sh"
 
 usage() {
-  echo "Usage: stage-prebuilt-binaries.sh <gateway|sandbox|supervisor|supervisor-output|sandbox-controller|all>" >&2
+  echo "Usage: stage-prebuilt-binaries.sh <gateway|sandbox|supervisor|supervisor-output|all>" >&2
 }
 
 normalize_arch() {
@@ -94,9 +94,6 @@ components_for_target() {
     supervisor|supervisor-output)
       echo "supervisor"
       ;;
-    sandbox-controller)
-      echo "sandbox-controller"
-      ;;
     all)
       echo "gateway driver-docker driver-podman sandbox supervisor"
       ;;
@@ -132,11 +129,6 @@ resolve_component() {
     supervisor)
       crate=openshell-supervisor
       binary=openshell-supervisor
-      target_libc=gnu
-      ;;
-    sandbox-controller)
-      crate=openshell-sandbox-controller
-      binary=openshell-sandbox-controller
       target_libc=gnu
       ;;
     *)

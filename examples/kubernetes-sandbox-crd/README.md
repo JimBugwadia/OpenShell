@@ -13,17 +13,29 @@ the cluster:
 DEMO_PAUSE=1 examples/kubernetes-sandbox-crd/demo.sh
 ```
 
+The controller lives in
+[ai-openshell/kubernetes-controllers](https://github.com/ai-openshell/kubernetes-controllers).
+By default, `demo.sh` installs its published chart. To build the controller
+from a checkout of that repository instead, set `CONTROLLER_REPO`:
+
+```shell
+CONTROLLER_REPO=../kubernetes-controllers examples/kubernetes-sandbox-crd/demo.sh
+```
+
 | File | Purpose |
 |---|---|
 | `README.md` | This walkthrough |
 | `demo.sh` | Runs the walkthrough and checks each step |
+| `build-gateway-image.sh` | Builds the gateway image from your checkout |
 | `argocd/` | Sample template and sandbox that the Argo CD step syncs |
 
 ## How it fits together
 
 - The **gateway** runs in namespace `openshell` and creates sandboxes as pods
   through Agent Sandbox.
-- The **controller** runs in namespace `openshell-controller`. It applies the
+- The **controller**, from
+  [ai-openshell/kubernetes-controllers](https://github.com/ai-openshell/kubernetes-controllers),
+  runs in namespace `openshell-controller`. It applies the
   `OpenShellSandbox`, `OpenShellSandboxTemplate`, and `OpenShellProvider`
   resources in each namespace labeled `openshell.ai/workspace=<workspace>` to
   that gateway workspace, and creates the workspace. This walkthrough uses
@@ -83,7 +95,7 @@ kubectl -n agent-sandbox-system rollout status deployment
 Build the gateway image and load it into the cluster:
 
 ```shell
-COMPONENT=gateway IMAGE_TAG=demo tasks/scripts/build-sandbox-controller-image.sh
+IMAGE_TAG=demo examples/kubernetes-sandbox-crd/build-gateway-image.sh
 kind load docker-image openshell/gateway:demo --name openshell
 ```
 
@@ -185,8 +197,9 @@ kubectl -n openshell wait --for=condition=Ready certificate/openshell-sandbox-co
 
 Run the controller in its own namespace. If it ran in `agents`, deleting that
 namespace would delete the controller before it could clean up the gateway
-sandboxes. Copy the certificate there, then build, load, and install the
-controller:
+sandboxes. Copy the certificate there, then install the controller's chart
+from
+[ai-openshell/kubernetes-controllers](https://github.com/ai-openshell/kubernetes-controllers):
 
 ```shell
 kubectl create namespace agents
@@ -201,22 +214,35 @@ kubectl -n openshell-controller create secret generic gateway-tls \
   --from-file="$CTRL/ca.crt" --from-file="$CTRL/tls.crt" --from-file="$CTRL/tls.key"
 rm -rf "$CTRL"
 
-IMAGE_TAG=demo tasks/scripts/build-sandbox-controller-image.sh
-kind load docker-image openshell/sandbox-controller:demo --name openshell
-helm install openshell-controller deploy/helm/openshell-sandbox-controller \
+helm install openshell-controller \
+  oci://ghcr.io/ai-openshell/kubernetes-controllers/charts/openshell-sandbox-controller \
   --namespace openshell-controller --wait \
-  --set image.repository=openshell/sandbox-controller --set image.tag=demo \
-  --set image.pullPolicy=Never \
   --set gateway.url=https://openshell.openshell.svc:8080 \
   --set gateway.tls.secretName=gateway-tls \
   --set "secretsNamespaces={agents}"
 kubectl -n openshell-controller logs deployment/openshell-controller-openshell-sandbox-controller
 ```
 
+To run a controller you build yourself, build its image from a checkout of
+that repository, load it into the cluster, and install the chart from the
+checkout:
+
+```shell
+docker build -t openshell/sandbox-controller:demo ../kubernetes-controllers
+kind load docker-image openshell/sandbox-controller:demo --name openshell
+helm install openshell-controller ../kubernetes-controllers/charts/openshell-sandbox-controller \
+  --namespace openshell-controller --wait \
+  --set image.repository=openshell/sandbox-controller --set image.tag=demo \
+  --set image.pullPolicy=Never \
+  --set gateway.url=https://openshell.openshell.svc:8080 \
+  --set gateway.tls.secretName=gateway-tls \
+  --set "secretsNamespaces={agents}"
+```
+
 The label opts namespace `agents` in and names its workspace, and
 `secretsNamespaces` lets the controller read provider Secrets there. The chart
 also installs the three CRDs and an admission policy that rejects OpenShell
-resources in namespaces without the label. The log shows `acquired Lease`
+resources in namespaces without the label. The log shows `acquired lease`
 and `created workspace agents` once the controller is running.
 
 When cert-manager renews the controller's certificate, copy it to Secret
@@ -488,7 +514,7 @@ need to act:
 A resource that reports `CreateReplayExhausted`, `DeleteReplayExhausted`,
 `NameCollision`, or `BindingChanged` won't delete by itself. Check the gateway
 sandbox before you remove its finalizer; see the
-[controller README](../../crates/openshell-sandbox-controller/README.md).
+[controller README](https://github.com/ai-openshell/kubernetes-controllers#readme).
 
 ## Clean up
 

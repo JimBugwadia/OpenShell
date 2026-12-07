@@ -5653,34 +5653,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "openshell-sandbox-controller"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "bytes",
- "chrono",
- "clap",
- "futures",
- "http 1.4.0",
- "http-body-util",
- "k8s-openapi",
- "kube",
- "kube-runtime",
- "noyalib",
- "openshell-policy",
- "openshell-sdk",
- "prost-types",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "thiserror 2.0.20",
- "tokio",
- "tonic",
- "tower",
- "uuid",
-]
-
-[[package]]
 name = "openshell-sdk"
 version = "0.0.0"
 dependencies = [
