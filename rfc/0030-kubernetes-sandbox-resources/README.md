@@ -447,12 +447,13 @@ kubectl wait ossbx/support-agent -n agents --for=condition=Available
 ## Implementation plan
 
 The gateway changes and the controller are opt-in, so they can land in steps
-without changing behavior for existing users. A working implementation, with
-tests and docs, is on
-[`feat/6073-k8s-sandbox-crd/JimBugwadia`](https://github.com/JimBugwadia/OpenShell/tree/feat/6073-k8s-sandbox-crd/JimBugwadia).
+without changing behavior for existing users. Working implementations, with
+tests and docs, already exist for both parts:
 
-The prototype is written in Rust in the core repository. It defines the
-behavior and tests that the Go controller must match.
+- The gateway changes are on
+  [`feat/6073-k8s-sandbox-crd/JimBugwadia`](https://github.com/JimBugwadia/OpenShell/tree/feat/6073-k8s-sandbox-crd/JimBugwadia).
+- The Go controller is ready to move into the new repository. It passes the
+  end-to-end checks in step 7 against a gateway built from that branch.
 
 1. **Gateway.** In the core repository, add `workspace_managers`,
    `workspace_provisioners`, the `managers` field on `Workspace`, and
@@ -461,41 +462,51 @@ behavior and tests that the Go controller must match.
    policy without applying it. Document the settings in the gateway
    configuration reference as experimental. Test that only managers can
    change a managed workspace and that other workspaces are unaffected.
-2. **Repository.** Create `ai-openshell/kubernetes-controllers` as one Go
-   module:
+2. **Go SDK.** Release [sdk-go](https://github.com/ai-openshell/sdk-go)
+   with the new fields and RPC. Until then, the controller sets
+   `expected_sandbox_id` as a raw protobuf field, and it checks policies
+   with the same rules as the CLI's policy parser.
+3. **Repository.** Create `ai-openshell/kubernetes-controllers` as one Go
+   module that holds the sandbox controller and, later, the gateway operator
+   proposed in <https://github.com/ai-openshell/openshell/issues/5847>:
 
    ```text
    kubernetes-controllers/
-   ├── api/                      CRD types, one package for each API group
+   ├── api/                                   CRD types, one package for each API group
    ├── cmd/
-   │   └── sandbox-controller/
-   ├── internal/
-   │   └── sandbox/
-   ├── charts/
-   │   └── openshell-sandbox-controller/
-   └── test/e2e/
+   │   ├── sandbox-controller/
+   │   └── gateway-operator/
+   ├── internal/                              a lint rule blocks imports between these
+   │   ├── sandbox/
+   │   └── gateway/
+   ├── charts/                                each chart has its own version and CRDs
+   │   ├── openshell-sandbox-controller/
+   │   └── openshell-gateway-operator/
+   └── test/e2e/                              the operator installs a gateway, and the controller runs against it
    ```
 
-   A gateway operator would add `cmd/gateway-operator/`, `internal/gateway/`,
-   and its own chart. A lint rule blocks imports between components. A tag
-   with a component prefix, such as `sandbox-controller/v0.1.0`, publishes
-   only that component's image and chart, so components release separately.
-3. **Controller.** Port the three resources, the request journal, namespace
+   A tag with a component prefix, such as `sandbox-controller/v0.1.0`,
+   publishes only that component's image and chart, so the components
+   release separately. Shared code, such as the gateway client, lives in its
+   own package under `internal/` that neither component owns.
+4. **Controller.** Add the three resources, the request journal, namespace
    opt-in, Secret handling, status streams, the `Available` condition,
-   template rollout status, leader election, and credential reload. Test
-   reconciliation against a mock gateway, including lost responses,
-   restarts, rejected changes, and deletion.
-4. **Packaging.** Add the controller image and the
-   `charts/openshell-sandbox-controller` chart, with Helm tests for install,
-   leader failover, credential rotation, namespace opt-in, and readiness.
-5. **Docs.** Add a Kubernetes sandbox resources page to the core docs, image
+   template rollout status, leader election, and credential reload, with
+   controller-runtime. Test reconciliation against a fake gateway, including
+   lost responses, restarts, rejected changes, and deletion.
+5. **Packaging.** Add the controller image and the
+   `charts/openshell-sandbox-controller` chart. CI checks that the chart's
+   CRDs and RBAC match the code. A Helm test in kind covers install, leader
+   failover, credential rotation, namespace opt-in, and readiness.
+6. **Docs.** Add a Kubernetes sandbox resources page to the core docs, image
    requirements, a walkthrough and the chart README in the new repository,
    and rows in the `debug-openshell-cluster` skill.
-6. **End-to-end tests.** Run the full stack in a kind cluster with a network
+7. **End-to-end tests.** Run the full stack in a kind cluster with a network
    plugin that enforces NetworkPolicy, such as Cilium. Check that the
    sandbox's workload pod can't connect out directly, that deleting a
    namespace removes its gateway objects, and that Argo CD reports sync,
-   health, self-heal, and prune correctly.
+   health, self-heal, and prune correctly. Once the gateway operator exists,
+   it installs the gateway for these tests.
 
 Possible follow-ups after the first release:
 
@@ -582,7 +593,7 @@ gateway.
 
 ### The controller in Rust, in the core repository
 
-The prototype takes this approach. Building the controller with the gateway
+An earlier prototype took this approach. Building the controller with the gateway
 catches API changes in one CI run and reuses the gateway's policy parser. But
 the controller and a gateway operator should release separately from the
 gateway, and the Rust crates aren't published, so a separate Rust repository
