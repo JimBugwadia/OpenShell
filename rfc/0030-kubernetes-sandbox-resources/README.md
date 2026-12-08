@@ -568,8 +568,9 @@ tests and docs, already exist for both parts:
 4. **Controller.** Add the three resources, the request journal, namespace
    opt-in, Secret handling, status streams, the `Available` condition,
    template rollout status, `templateUpdatePolicy`, leader election, and
-   credential reload, with controller-runtime. Test reconciliation against a fake gateway, including
-   lost responses, restarts, rejected changes, and deletion.
+   credential reload, with controller-runtime. Test reconciliation against
+   a fake gateway, including lost responses, restarts, rejected changes, and
+   deletion.
 5. **Packaging.** Add the controller image and the
    `charts/openshell-sandbox-controller` chart. CI checks that the chart's
    CRDs and RBAC match the code. A Helm test in kind covers install, leader
