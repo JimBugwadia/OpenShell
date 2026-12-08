@@ -36,8 +36,9 @@ API that the CLI and SDKs use. It doesn't create pods or other compute
 resources.
 
 Each namespace that opts in maps to one gateway workspace. A new gateway
-setting, `workspace_managers`, lets only the controller create or change the
-sandboxes, templates, and providers in that workspace. Other users can still
+setting, `workspace_managers`, lets only the identities you list, such as the
+controller, create or change the sandboxes, templates, and providers in that
+workspace. Other users can still
 read them, connect to sandboxes, and run commands in them. Workspaces without
 the setting, and gateways without the controller, work as they do today.
 
@@ -178,6 +179,7 @@ metadata:
 spec:
   templateRef:
     name: support-agent
+  templateUpdatePolicy: InPlace
   providers: [nvidia]
   command: ["/app/agent", "--serve"]
   restartPolicy: Always
@@ -187,15 +189,36 @@ spec:
 **`OpenShellSandbox`** has the same inputs as a gateway sandbox: a
 `templateRef` or an inline `workload`, but not both; `providers`; `command`;
 `restartPolicy`; `serviceExposures`; and an inline `policy`. It adds
-`stopped`.
+`stopped` and `templateUpdatePolicy`.
 
-- You can change `providers`, `policy`, and `stopped`. The controller attaches
-  or detaches providers, applies the policy, and stops or starts the sandbox.
-  The sandbox keeps its ID.
+- You can change `providers`, `policy`, `stopped`, and
+  `templateUpdatePolicy`. The controller attaches or detaches providers,
+  applies the policy, and stops or starts the sandbox. The sandbox keeps its
+  ID.
+- The controller attaches and detaches only the providers in `spec.providers`.
+  It leaves alone providers that another manager attached; see
+  [More than one manager](#more-than-one-manager).
 - You can't change `templateRef`, `workload`, `command`, `restartPolicy`, or
   `serviceExposures`, because they apply only when the sandbox starts. A CEL
   rule in the CRD rejects changes to them, so `kubectl apply` fails instead of
   being ignored. To run a different workload, create a new resource.
+
+`templateUpdatePolicy` decides what happens to an existing sandbox when its
+template publishes a new revision:
+
+- **`Never`**, the default. The sandbox keeps the revision it started with.
+- **`InPlace`**. The controller stops the sandbox, updates its image,
+  command, and environment to the new revision's with the gateway's
+  `UpdateSandbox` RPC (<https://github.com/ai-openshell/openshell/pull/4873>),
+  and starts it again if it was running. The sandbox keeps its ID and
+  persistent storage, and `status.templateRevision` shows the revision it
+  runs. If the new revision changes a setting that `UpdateSandbox` can't
+  apply, such as resources, or the compute driver doesn't support updates,
+  the sandbox stays on its revision and reports `TemplateUpdateUnsupported`.
+
+A sandbox with an inline `workload` has no template, so it ignores the field.
+A later `Recreate` value could delete and recreate the sandbox for changes
+that `InPlace` can't apply.
 
 **`OpenShellSandboxTemplate`** holds the image and workload settings, so Git
 has the reviewed workload, not only its name. Gateway templates can't be
@@ -265,13 +288,20 @@ Two gateway settings control who can change a workspace's objects:
 ```toml
 [openshell.gateway]
 # Identities that become the manager of each workspace they create.
-workspace_provisioners = ["mtls:openshell-sandbox-controller"]
+workspace_provisioners = [
+  { identity = "mtls:openshell-sandbox-controller" },
+]
 
 [openshell.gateway.workspace_managers]
 # Per workspace, the identities allowed to change its sandboxes, templates,
 # and providers.
-agents = ["mtls:openshell-sandbox-controller"]
+agents = [
+  { identity = "mtls:openshell-sandbox-controller" },
+]
 ```
+
+Each entry is an object, so fields such as `scopes` can be added later
+without changing the format. The gateway rejects unknown keys when it starts.
 
 Each identity has the form `<provider>:<subject>`, which the gateway's
 authentication already uses. The subject is the client certificate CN for
@@ -290,9 +320,8 @@ delete a sandbox in an emergency. The controller then reports the sandbox as
 missing and doesn't recreate it.
 
 - The gateway checks the caller's identity on every API, regardless of client.
-- The setting is a list, so several controllers, for example one per cluster,
-  can manage one workspace, and mixed managers can be added later without a
-  data migration.
+- The setting is a list, so several identities can manage one workspace; see
+  [More than one manager](#more-than-one-manager).
 - When the controller creates a workspace, the gateway records the manager in
   the `internal.openshell.ai/workspace-managers` annotation. A
   `workspace_managers` entry overrides it. `openshell workspace get` shows the
@@ -304,6 +333,52 @@ missing and doesn't recreate it.
 Approving a policy advisor draft changes a running sandbox's policy, so it's
 blocked in a managed workspace. To allow a rule for a declared sandbox, add it
 to the sandbox's policy in Git.
+
+#### More than one manager
+
+A workspace can list several managers, such as two controllers, one for each
+cluster, or the controller and a service that calls the gateway API directly.
+For example, a service that creates a sandbox for each user session, or one
+that attaches each user's providers to declared sandboxes at runtime:
+
+```toml
+[openshell.gateway.workspace_managers]
+agents = [
+  { identity = "mtls:openshell-sandbox-controller" },
+  { identity = "mtls:session-api" },
+]
+```
+
+The controller changes only what its resources declare, so the managers don't
+undo each other's work:
+
+- It attaches and detaches only the providers in a sandbox's
+  `spec.providers`. A provider that another manager attached stays attached.
+- It changes and deletes only the gateway objects that it created. Sandboxes
+  and providers that another manager created in the workspace aren't
+  affected.
+
+Every manager has full access, so `mtls:session-api` could also delete a
+declared sandbox. The controller then reports the sandbox as missing, as it
+does after an emergency delete. A follow-up can add `scopes` to an entry to
+limit what that manager may change:
+
+```toml
+agents = [
+  { identity = "mtls:openshell-sandbox-controller" },
+  { identity = "mtls:session-api", scopes = ["providers"] },
+]
+```
+
+- An entry without `scopes` is a full manager. An empty list is rejected.
+- `providers` lets the manager create, change, and delete its own providers,
+  and attach or detach providers on any sandbox in the workspace.
+- `sandboxes` and `templates` let the manager create, change, and delete its
+  own sandboxes or templates.
+- A scoped manager changes only objects that it created. The gateway records
+  each object's creator.
+- `workspace_provisioners` entries take the same fields, and
+  `openshell workspace get` shows each manager's scopes.
 
 ### Reconciliation, status, and deletion
 
@@ -455,8 +530,9 @@ tests and docs, already exist for both parts:
 - The Go controller is ready to move into the new repository. It passes the
   end-to-end checks in step 7 against a gateway built from that branch.
 
-1. **Gateway.** In the core repository, add `workspace_managers`,
-   `workspace_provisioners`, the `managers` field on `Workspace`, and
+1. **Gateway.** In the core repository, add `workspace_managers` and
+   `workspace_provisioners` with object entries, the `managers` field on
+   `Workspace`, and
    `expected_sandbox_id` on `DeleteSandboxRequest`. Enforce managers for
    sandboxes, templates, and providers. Add an RPC that validates a sandbox
    policy without applying it. Document the settings in the gateway
@@ -491,8 +567,8 @@ tests and docs, already exist for both parts:
    own package under `internal/` that neither component owns.
 4. **Controller.** Add the three resources, the request journal, namespace
    opt-in, Secret handling, status streams, the `Available` condition,
-   template rollout status, leader election, and credential reload, with
-   controller-runtime. Test reconciliation against a fake gateway, including
+   template rollout status, `templateUpdatePolicy`, leader election, and
+   credential reload, with controller-runtime. Test reconciliation against a fake gateway, including
    lost responses, restarts, rejected changes, and deletion.
 5. **Packaging.** Add the controller image and the
    `charts/openshell-sandbox-controller` chart. CI checks that the chart's
@@ -512,6 +588,10 @@ Possible follow-ups after the first release:
 
 - **Warm pools.** Template startup settings, with the revision rules in
   [Resources](#resources).
+- **Scoped managers.** The `scopes` field in
+  [More than one manager](#more-than-one-manager).
+- **`Recreate`.** A `templateUpdatePolicy` value for template changes that
+  `UpdateSandbox` can't apply.
 - **A read-only runtime view.** A `SandboxRuntime` resource in its own API
   group, such as `runtime.openshell.ai`, served by an aggregated API server
   that reads live state from the gateway, like metrics-server serves
@@ -641,9 +721,9 @@ can take over retries from the controller without changing the resources.
   `k8s:system:serviceaccount:openshell-controller:openshell-sandbox-controller` in
   `workspace_managers`. This works only when the gateway runs in the same
   cluster.
-- Should a session service and the controller be able to manage the same
-  workspace? Which use cases justify the per-object ownership rules this
-  needs?
+- Which scopes do scoped managers need beyond `providers`, `sandboxes`, and
+  `templates`? Should a scoped manager be able to change objects that another
+  manager created?
 - When should policy get its own resource, and should teams share policies
   across namespaces?
 - Should templates be shareable across namespaces, so platform teams can
@@ -652,5 +732,6 @@ can take over retries from the controller without changing the resources.
 - Do agents need a readiness probe that the supervisor runs inside the
   sandbox? It would test the agent itself, but needs a template field,
   supervisor support, and a gateway condition.
-- Should a sandbox set with a replica count be added for identical workers,
-  and how would a new template revision reach existing members?
+- Should a sandbox set with a replica count be added for identical workers?
+  It would apply `templateUpdatePolicy` to its members, so it would need
+  rollout controls, such as how many members to update at a time.
