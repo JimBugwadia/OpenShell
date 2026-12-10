@@ -23,7 +23,7 @@ RFC number from that issue.
 ## Summary
 
 This RFC adds an optional Kubernetes controller and three custom resources in
-the API group `openshell.ai/v1alpha1`:
+the API group `sandbox.openshell.ai/v1alpha1`:
 
 - `OpenShellSandbox`
 - `OpenShellSandboxTemplate`
@@ -131,14 +131,17 @@ graph LR
   and the published [Go SDK](https://github.com/ai-openshell/sdk-go), in a new
   `ai-openshell/kubernetes-controllers` repository. A gateway operator,
   proposed in <https://github.com/ai-openshell/openshell/issues/5847>, can
-  later share that repository. The compute driver and the gateway's Helm
-  chart stay in the core repository. The controller validates policy with a
+  later share that repository as a separate Go module. The compute driver
+  and the gateway's Helm chart stay in the core repository. The controller validates policy with a
   gateway RPC, so it doesn't need the gateway's Rust code.
 
 ### Resources
 
-All three resources are namespaced, in API group `openshell.ai`, version
-`v1alpha1`.
+All three resources are namespaced, in API group `sandbox.openshell.ai`,
+version `v1alpha1`. Labels, annotations, and finalizers keep the
+`openshell.ai/` prefix. The gateway operator's resources use their own group,
+`operator.openshell.ai`, so each component's chart owns all the CRDs in one
+group.
 
 | Resource | Short name | Gateway object |
 |---|---|---|
@@ -147,7 +150,7 @@ All three resources are namespaced, in API group `openshell.ai`, version
 | `OpenShellProvider` | `osprov` | A provider. Credentials come from Kubernetes Secrets in the same namespace. |
 
 ```yaml
-apiVersion: openshell.ai/v1alpha1
+apiVersion: sandbox.openshell.ai/v1alpha1
 kind: OpenShellSandboxTemplate
 metadata:
   name: support-agent
@@ -158,7 +161,7 @@ spec:
     cpu: "2"
     memory: 4Gi
 ---
-apiVersion: openshell.ai/v1alpha1
+apiVersion: sandbox.openshell.ai/v1alpha1
 kind: OpenShellProvider
 metadata:
   name: nvidia
@@ -171,7 +174,7 @@ spec:
         name: nvidia-credentials
         key: api-key
 ---
-apiVersion: openshell.ai/v1alpha1
+apiVersion: sandbox.openshell.ai/v1alpha1
 kind: OpenShellSandbox
 metadata:
   name: support-agent
@@ -491,7 +494,7 @@ by the External Secrets Operator.
   deletes its RoleBindings in no particular order. If the controller's access
   to its own resources were namespaced, it could lose it before removing its
   finalizers, and the namespace would never finish deleting. The cluster-wide
-  grant covers only `openshell.ai` resources and namespaces. Deleting
+  grant covers only `sandbox.openshell.ai` resources and namespaces. Deleting
   resources doesn't need Secrets.
 
 Refresh material that many providers share, such as one OAuth client secret,
@@ -542,29 +545,47 @@ tests and docs, already exist for both parts:
    with the new fields and RPC. Until then, the controller sets
    `expected_sandbox_id` as a raw protobuf field, and it checks policies
    with the same rules as the CLI's policy parser.
-3. **Repository.** Create `ai-openshell/kubernetes-controllers` as one Go
-   module that holds the sandbox controller and, later, the gateway operator
-   proposed in <https://github.com/ai-openshell/openshell/issues/5847>:
+3. **Repository.** Create `ai-openshell/kubernetes-controllers` with one Go
+   module for each component: the sandbox controller and, later, the gateway
+   operator proposed in <https://github.com/ai-openshell/openshell/issues/5847>.
+   The operator installs the gateway's Helm chart, so it releases whenever
+   that chart changes, which is more often than the sandbox controller:
 
    ```text
    kubernetes-controllers/
-   ├── api/                                   CRD types, one package for each API group
-   ├── cmd/
-   │   ├── sandbox-controller/
-   │   └── gateway-operator/
-   ├── internal/                              a lint rule blocks imports between these
-   │   ├── sandbox/
-   │   └── gateway/
-   ├── charts/                                each chart has its own version and CRDs
-   │   ├── openshell-sandbox-controller/
-   │   └── openshell-gateway-operator/
-   └── test/e2e/                              the operator installs a gateway, and the controller runs against it
+   ├── go.work                     joins the modules for local development
+   ├── Makefile                    runs a target in every component
+   ├── sandbox-controller/         module …/kubernetes-controllers/sandbox-controller
+   │   ├── api/v1alpha1/           sandbox.openshell.ai
+   │   ├── cmd/  internal/  config/
+   │   ├── chart/                  openshell-sandbox-controller
+   │   └── Dockerfile
+   ├── gateway-operator/           module …/kubernetes-controllers/gateway-operator
+   │   ├── api/v1alpha1/           operator.openshell.ai
+   │   └── chart/                  pins the gateway chart version it installs
+   ├── tools/                      module that pins controller-gen for every component
+   ├── test/e2e/                   a suite for each component, and one for both together
+   ├── examples/
+   └── hack/                       scripts that every component uses
    ```
 
-   A tag with a component prefix, such as `sandbox-controller/v0.1.0`,
-   publishes only that component's image and chart, so the components
-   release separately. Shared code, such as the gateway client, lives in its
-   own package under `internal/` that neither component owns.
+   - **Releases.** A tag such as `sandbox-controller/v0.1.0` publishes that
+     component's image and chart, and it's also the Go module version tag.
+   - **Reuse.** Components never import each other: CI builds each module
+     with `GOWORK=off`, and a lint rule blocks such imports in the workspace.
+     Code that isn't specific to Kubernetes, such as dialing the gateway and
+     reloading rotated credentials, moves to the Go SDK. A shared module
+     holds Kubernetes helpers only once a second component needs them.
+     Components use each other through published images and charts.
+   - **CI.** One reusable workflow checks a component: build, tests, lint,
+     generated files, the chart, and the image. CI runs it for each component
+     that a change touches, or for all of them when shared files such as
+     `hack/` or `tools/` change. A single job reports the result, for branch
+     protection.
+   - **End-to-end tests.** They share the kind, cert-manager, and gateway
+     setup. They run against a published gateway once one supports
+     workspace managers, and against a gateway built from source on request.
+     A test of both components together applies `examples/`.
 4. **Controller.** Add the three resources, the request journal, namespace
    opt-in, Secret handling, status streams, the `Available` condition,
    template rollout status, `templateUpdatePolicy`, leader election, and
@@ -681,6 +702,15 @@ gateway, and the Rust crates aren't published, so a separate Rust repository
 would pin git dependencies on the core repository. The Go SDK is published
 and versioned, and Go with controller-runtime is the usual toolchain for
 Kubernetes controllers and operators.
+
+### One Go module for every component
+
+One module is simpler: one `go.mod`, one CI job, and shared packages under
+`internal/`. But the gateway operator follows the gateway's Helm chart and
+releases more often than the sandbox controller. In one module, a Go module
+version would cover both, their dependency upgrades would move together, and
+anyone importing the sandbox API would also pull in the operator's
+dependencies.
 
 ### Running the CLI from CI, or doing nothing
 
