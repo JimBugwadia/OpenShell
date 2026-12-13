@@ -1,0 +1,108 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+title: "Manage Sandboxes with Kubernetes Resources"
+sidebar-title: "Sandbox Resources"
+description: "Declare OpenShell sandboxes, templates, and providers as Kubernetes resources, and deliver them with kubectl, Argo CD, or Flux."
+keywords: "Kubernetes, CRD, Controller, GitOps, Argo CD, Flux, OpenShellSandbox, Sandbox Guard"
+position: 8
+---
+
+The OpenShell sandbox controller lets you declare long-lived sandboxes,
+templates, and providers as Kubernetes resources. You can apply them with
+kubectl, deliver them from Git with Argo CD or Flux, and wait for them with
+`kubectl wait`. The controller calls the gateway's public API, the same API
+that the CLI uses, so it works with a gateway you install any way you like.
+
+The controller and its Helm chart live in the
+[ai-openshell/kubernetes-controllers](https://github.com/ai-openshell/kubernetes-controllers)
+repository.
+
+<Warning>
+The controller and its resources are experimental. Fields in
+`sandbox.openshell.ai/v1alpha1` can change.
+</Warning>
+
+## Resources
+
+| Resource | Short name | Gateway object |
+|---|---|---|
+| `OpenShellSandbox` | `ossbx` | A sandbox. |
+| `OpenShellSandboxTemplate` | `ossbxt` | A template. Each spec change publishes a new revision. |
+| `OpenShellProvider` | `osprov` | A provider. Credentials come from Kubernetes Secrets in the same namespace. |
+
+Use these resources for agents you manage by name. If your application creates
+a sandbox for each user or conversation, create those with the gateway API.
+
+## How Namespaces Map to Workspaces
+
+You opt a namespace in with the `openshell.ai/workspace` label. Its value names
+the gateway workspace that receives the namespace's resources. Each namespace
+maps to one workspace, and each workspace to one namespace, so Kubernetes RBAC
+on the namespace controls who can declare objects in the workspace.
+
+The controller doesn't create or delete workspaces. A platform administrator
+creates each workspace and adds the controller's identity as a member with the
+`admin` role, which templates and providers require. Until then, resources
+report `WorkspaceNotFound` or `WorkspaceForbidden`.
+
+The label decides which workspace a namespace writes to. If tenants can label
+their own namespaces, restrict who can set `openshell.ai/workspace`.
+
+## Set Up a Namespace
+
+1. Install the controller chart. The
+   [chart README](https://github.com/ai-openshell/kubernetes-controllers/blob/main/sandbox-controller/chart/README.md)
+   lists its values, including the gateway URL, the controller's client
+   certificate, and the namespaces whose Secrets it can read.
+
+2. As a platform administrator, create the workspace and make the controller a
+   workspace admin. The subject is the common name of the controller's client
+   certificate:
+
+   ```shell
+   openshell workspace create --name agents
+   openshell workspace member add \
+     --workspace agents \
+     --subject openshell-sandbox-controller \
+     --role admin
+   ```
+
+3. Label the namespace, apply your resources, and wait for them:
+
+   ```shell
+   kubectl label namespace agents openshell.ai/workspace=agents
+   kubectl apply -f support-agent.yaml
+   kubectl wait ossbx/support-agent -n agents --for=condition=Available
+   ```
+
+The
+[walkthrough](https://github.com/ai-openshell/kubernetes-controllers/blob/main/examples/README.md)
+covers a complete example, including providers backed by Secrets and template
+updates.
+
+## Changes Made Outside Kubernetes
+
+Someone with workspace access can still change or delete a declared object
+with the CLI or an SDK. The controller detects these changes and reports them
+as drift: each resource has an `InSync` condition with a reason, and the
+controller emits a `DriftDetected` event. The controller doesn't undo drift.
+To restore the declared state, fix the cause and add the `openshell.ai/reapply`
+annotation to the resource. The controller never recreates a deleted sandbox.
+
+To prevent these changes, install the optional sandbox guard with the chart.
+The guard is a [gateway interceptor](/extensibility/gateway-interceptors) that
+rejects writes to declared objects from anyone except the controller. Other
+callers can still read the objects and connect to sandboxes. The chart README
+shows the gateway configuration that registers the guard.
+
+## Check Status
+
+Each resource reports `Ready` when the gateway accepts its spec. An
+`OpenShellSandbox` also reports `Available` when the sandbox runs with the
+applied policy and ready providers; use `Available` in GitOps health checks.
+When a resource doesn't progress, read its conditions and the controller logs:
+
+```shell
+kubectl get ossbx,ossbxt,osprov -n agents
+kubectl describe ossbx/support-agent -n agents
+```
