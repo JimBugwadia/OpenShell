@@ -326,7 +326,10 @@ gateway lookup:
   `namePrefix` they start with, for the kinds in its `scopes`. Prefixes can't
   overlap, so each name has at most one owner.
 - **Everything else** is read-only in a managed workspace, except for
-  break-glass operations.
+  break-glass operations. This includes names that no resource declares, and
+  service exposures and policy draft approvals on declared sandboxes.
+  Connecting to sandboxes, provider profiles, and gateway-wide settings
+  aren't governed.
 
 A workspace is managed when a namespace that the controller serves maps to it.
 Workspaces that no labeled namespace uses aren't affected.
@@ -346,7 +349,8 @@ metadata:
   name: agents                  # the gateway workspace
 spec:
   managers:
-  - identity: mtls:session-api
+  - provider: mtls
+    subject: session-api
     scopes: [providers]
     namePrefix: session-
   breakGlass:
@@ -354,13 +358,14 @@ spec:
     operations: [StopSandbox, DeleteSandbox]
 status:
   namespace: agents
-  enforcement: Guard            # DetectOnly or Guard
+  enforcement:
+    mode: Guard                 # DetectOnly, Guard, or Unknown
   conditions: [...]
 ```
 
-- **`identity`** has the form `<provider>:<subject>`, which the gateway's
-  authentication already uses: the client certificate CN for `mtls`, and the
-  token's `sub` claim for `oidc`.
+- **`provider` and `subject`** identify the caller the way the gateway's
+  authentication does: the client certificate CN for `mtls`, and the token's
+  `sub` claim for `oidc`.
 - **`scopes`** lists the kinds the manager may write: `sandboxes`,
   `templates`, or `providers`. `providers` also lets the manager attach and
   detach its own providers on any sandbox in the workspace, including
@@ -401,7 +406,8 @@ doesn't change requests.
   from cert-manager, and the gateway trusts it with `tls_ca_cert_path`. Each
   call carries a short-lived token that the gateway signs. The guard checks
   its signature with the gateway's published keys, its issuer, and its
-  audience, `urn:openshell:interceptor:sandbox-guard`. It answers `Describe`
+  audience, which defaults to the gateway's derived value,
+  `urn:openshell:extension:interceptor:sandbox-guard`. It answers `Describe`
   without a token, because the manifest isn't secret and the gateway calls it
   before its keys are published.
 - **How it knows the caller.** The gateway passes the authenticated
@@ -418,7 +424,8 @@ doesn't change requests.
 
 The controller checks that the guard is active instead of trusting the chart.
 Every few minutes it deletes a reserved sandbox name that never exists,
-`openshell-guard-probe-<random>`. The guard rejects the request with a
+`openshell-guard-probe-<random>`, after checking that it doesn't exist. The
+guard rejects the request with a
 message that echoes the random value; a gateway without the guard reports
 `NotFound`. The result sets `status.enforcement` on each
 `OpenShellWorkspace` and the `openshell_controller_enforcement` metric.
