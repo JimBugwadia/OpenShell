@@ -80,7 +80,10 @@ async fn protected_state() -> (tempfile::TempDir, Arc<ServerState>) {
     (directory, state)
 }
 
-fn configure_key(state: &mut Arc<ServerState>, directory: &tempfile::TempDir) {
+pub(in crate::grpc::mutation_replay) fn configure_key(
+    state: &mut Arc<ServerState>,
+    directory: &tempfile::TempDir,
+) {
     let key = directory.path().join("private-key");
     std::fs::write(&key, b"test-only stable private fingerprint material").unwrap();
     Arc::get_mut(state).unwrap().config.gateway_jwt =

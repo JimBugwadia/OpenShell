@@ -109,11 +109,31 @@ To gate sandbox activation, bind `validate` to `CreateSandbox`, `StartSandbox`, 
 
 The gateway maintains the canonical [interceptable route allowlist](https://github.com/ai-openshell/openshell/blob/main/crates/openshell-gateway-interceptors/src/routes.rs). Read the interceptor manifest and gateway startup diagnostics when selecting bindings. Unknown, streaming, read-only, and non-allowlisted RPCs cannot be intercepted.
 
+To guard workspace-scoped resources, bind `validate` to `CreateSandboxTemplate`, `DeleteSandboxTemplate`, `DeleteWorkspace`, `AddWorkspaceMember`, and `RemoveWorkspaceMember`.
+
 Choose a phase by intent:
 
 - Use `modify_operation` to apply defaults or controlled changes.
 - Use `validate` to enforce a rule without changing the request.
 - Use `post_commit` to notify or audit an external system after success.
+
+## Compare Against Current State
+
+For updates and deletes, the `validate` phase receives `current_state`: the stored object the request targets, in the same protobuf JSON form as gateway responses. The gateway loads it after `modify_operation`, so it matches the request your interceptor validates. Fields marked secret are omitted, and provider credential values are never included.
+
+| RPC                                                                                                | `current_state`           | Target fields in the proposed operation              |
+| -------------------------------------------------------------------------------------------------- | ------------------------- | ---------------------------------------------------- |
+| `DeleteSandbox`, `StopSandbox`, `StartSandbox`, `SuspendSandbox`, `ResumeSandbox`, `UpdateSandbox` | `Sandbox`                 | `workspaceScope.workspace`, `name`                   |
+| `AttachSandboxProvider`, `DetachSandboxProvider`, `UpdateConfig`                                   | `Sandbox`                 | `workspaceScope.workspace`, `sandbox`                |
+| `UpdateProvider`                                                                                   | `Provider`                | `workspaceScope.workspace`, `provider.metadata.name` |
+| `DeleteProvider`                                                                                   | `Provider`                | `workspaceScope.workspace`, `name`                   |
+| `DeleteSandboxTemplate`                                                                            | `SandboxWorkloadTemplate` | `workspaceScope.workspace`, `name`                   |
+| `DeleteWorkspace`                                                                                  | `Workspace`               | `name`                                               |
+| `AddWorkspaceMember`, `RemoveWorkspaceMember`                                                      | `WorkspaceMember`         | `workspaceScope.workspace`, `principalSubject`       |
+
+`current_state` is unset when the object does not exist, when the caller cannot read it, for global `UpdateConfig` requests, and for create RPCs such as `CreateSandboxTemplate`, whose target is `template.metadata.name`. An empty or missing `workspaceScope.workspace` selects the `default` workspace.
+
+For example, to reject a `DeleteSandbox` that targets a replaced sandbox, compare `current_state.metadata.id` with the sandbox ID your interceptor expects.
 
 ## Mutate Operations Safely
 
@@ -184,7 +204,7 @@ The gateway emits structured evaluation logs containing the interceptor name, bi
 ## Current Limitations
 
 - Only explicitly allowlisted unary write RPCs are interceptable. New gateway RPCs are non-interceptable until added to the allowlist.
-- `current_state` is available only in the `validate` contract. The gateway does not yet populate it with method-specific state.
+- `current_state` is available only in the `validate` contract, and only for the RPCs listed in [Compare Against Current State](#compare-against-current-state).
 - Registration changes require a gateway restart.
 - Service health checks and runtime registration are not available. [Extension Authentication](/extensibility/overview#current-limitations) lists authentication limitations.
 - Interceptors cannot receive or mutate protobuf fields marked secret.

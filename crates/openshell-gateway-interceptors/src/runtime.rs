@@ -37,7 +37,41 @@ pub struct GatewayInterceptorRuntime {
 #[derive(Debug, Clone)]
 pub struct EvaluationContext {
     pub principal: BTreeMap<String, String>,
-    pub validate_current_state: Option<Value>,
+    pub validate_current_state: Option<CurrentState>,
+}
+
+/// Stored gateway object sent as `ValidateEvaluation.current_state`.
+///
+/// The runtime renders it with the same protobuf JSON view as the proposed
+/// operation, so fields marked secret are omitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurrentState {
+    /// Fully qualified protobuf message name, such as `openshell.v1.Sandbox`.
+    pub type_name: String,
+    /// Protobuf-encoded message bytes.
+    pub message: Vec<u8>,
+}
+
+/// Request after `modify_operation` and before `validate`.
+#[derive(Debug, Clone)]
+pub struct PreparedRequest {
+    selector: RpcSelector,
+    input_type: String,
+    operation: ValidatedOperation,
+}
+
+impl PreparedRequest {
+    /// Public RPC path, such as `/openshell.v1.OpenShell/DeleteSandbox`.
+    #[must_use]
+    pub fn path(&self) -> String {
+        format!("/{}/{}", self.selector.service, self.selector.method)
+    }
+
+    /// Protobuf encoding of the operation after modifications.
+    #[must_use]
+    pub fn message(&self) -> &[u8] {
+        &self.operation.encoded
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +158,17 @@ impl GatewayInterceptorRuntime {
         body: &[u8],
         context: &EvaluationContext,
     ) -> std::result::Result<InterceptedRequest, Status> {
+        let prepared = self.prepare_request(path, body, context).await?;
+        self.validate_request(prepared, context).await
+    }
+
+    /// Decode the request and run `modify_operation` bindings.
+    pub async fn prepare_request(
+        &self,
+        path: &str,
+        body: &[u8],
+        context: &EvaluationContext,
+    ) -> std::result::Result<PreparedRequest, Status> {
         let selector = RpcSelector::from_grpc_path(path)
             .ok_or_else(|| Status::invalid_argument("invalid gRPC method path"))?;
         let input_type = self
@@ -136,10 +181,10 @@ impl GatewayInterceptorRuntime {
             .codec
             .decode_bytes_to_json(&input_type, &frame.message)
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
-        let mut operation = ValidatedOperation::new(&self.codec, &input_type, operation)
+        let operation = ValidatedOperation::new(&self.codec, &input_type, operation)
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
 
-        operation = self
+        let operation = self
             .evaluate_phase(
                 &selector,
                 Phase::ModifyOperation,
@@ -148,7 +193,31 @@ impl GatewayInterceptorRuntime {
                 context,
             )
             .await?;
-        operation = self
+        Ok(PreparedRequest {
+            selector,
+            input_type,
+            operation,
+        })
+    }
+
+    /// True when a `validate` binding will receive `current_state`.
+    #[must_use]
+    pub fn wants_current_state(&self, prepared: &PreparedRequest) -> bool {
+        self.plan.has_binding(&prepared.selector, Phase::Validate)
+    }
+
+    /// Run `validate` bindings and encode the request for dispatch.
+    pub async fn validate_request(
+        &self,
+        prepared: PreparedRequest,
+        context: &EvaluationContext,
+    ) -> std::result::Result<InterceptedRequest, Status> {
+        let PreparedRequest {
+            selector,
+            input_type,
+            operation,
+        } = prepared;
+        let operation = self
             .evaluate_phase(&selector, Phase::Validate, &input_type, operation, context)
             .await?;
 
@@ -222,13 +291,29 @@ impl GatewayInterceptorRuntime {
             return Ok(operation);
         };
 
+        let current_state = if phase == Phase::Validate {
+            context
+                .validate_current_state
+                .as_ref()
+                .map(|state| current_state_struct(&self.codec, state))
+                .transpose()
+                .map_err(|err| Status::internal(err.to_string()))?
+        } else {
+            None
+        };
         let mut operation = operation;
         for plan in plans {
             let interceptor_view = self
                 .codec
                 .decode_bytes_to_interceptor_json(operation_type, &operation.encoded)
                 .map_err(|err| Status::internal(err.to_string()))?;
-            let result = evaluate_plan(plan, interceptor_view, context).await;
+            let result = evaluate_plan(
+                plan,
+                interceptor_view,
+                &context.principal,
+                current_state.as_ref(),
+            )
+            .await;
             let result = match result {
                 Ok(result) => result,
                 Err(err) => {
@@ -304,18 +389,20 @@ fn validate_patch_visibility(
     Ok(())
 }
 
+/// Render stored state with the interceptor view, which omits secret fields.
+fn current_state_struct(codec: &ProtoJsonCodec, state: &CurrentState) -> Result<Struct> {
+    json_to_struct(codec.decode_bytes_to_interceptor_json(&state.type_name, &state.message)?)
+}
+
 async fn evaluate_plan(
     plan: &BindingPlan,
     operation: Value,
-    context: &EvaluationContext,
+    principal: &BTreeMap<String, String>,
+    current_state: Option<&Struct>,
 ) -> Result<InterceptorResult> {
     let operation = json_to_struct(operation)?;
     let current_state = if plan.phase == Phase::Validate {
-        context
-            .validate_current_state
-            .clone()
-            .map(json_to_struct)
-            .transpose()?
+        current_state.cloned()
     } else {
         None
     };
@@ -324,7 +411,7 @@ async fn evaluate_plan(
         binding_id: plan.binding_id.clone(),
         service: plan.selector.service.clone(),
         method: plan.selector.method.clone(),
-        principal: context.principal.clone().into_iter().collect(),
+        principal: principal.clone().into_iter().collect(),
         phase: Some(phase_evaluation(plan.phase, operation, current_state)),
     };
 
@@ -767,7 +854,7 @@ mod tests {
         ] {
             let plan = test_modify_plan(failure_policy);
             let started = Instant::now();
-            let error = evaluate_plan(&plan, serde_json::json!({}), &context)
+            let error = evaluate_plan(&plan, serde_json::json!({}), &context.principal, None)
                 .await
                 .expect_err("the service is unreachable")
                 .to_string();
@@ -908,6 +995,38 @@ mod tests {
 
         assert_eq!(provider.config["region"], "new");
         assert_eq!(provider.credentials["GITHUB_TOKEN"], "secret-value");
+    }
+
+    #[test]
+    fn current_state_uses_the_interceptor_view_without_secrets() {
+        let codec = ProtoJsonCodec::openshell().unwrap();
+        let provider = Provider {
+            metadata: Some(openshell_core::proto::datamodel::v1::ObjectMeta {
+                id: "provider-id".to_string(),
+                name: "github".to_string(),
+                workspace: "team-a".to_string(),
+                ..Default::default()
+            }),
+            r#type: "github".to_string(),
+            credentials: HashMap::from([("GITHUB_TOKEN".to_string(), "secret-value".to_string())]),
+            config: HashMap::from([("region".to_string(), "us".to_string())]),
+            ..Provider::default()
+        };
+        let state = CurrentState {
+            type_name: "openshell.datamodel.v1.Provider".to_string(),
+            message: provider.encode_to_vec(),
+        };
+
+        let rendered = openshell_core::proto_struct::struct_to_json_value(
+            &current_state_struct(&codec, &state).unwrap(),
+        );
+
+        assert_eq!(rendered["metadata"]["id"], "provider-id");
+        assert_eq!(rendered["metadata"]["name"], "github");
+        assert_eq!(rendered["metadata"]["workspace"], "team-a");
+        assert_eq!(rendered["config"]["region"], "us");
+        assert!(rendered.get("credentials").is_none());
+        assert!(!rendered.to_string().contains("secret-value"));
     }
 
     #[test]

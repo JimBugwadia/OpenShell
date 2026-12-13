@@ -41,6 +41,11 @@ pub const INTERCEPTABLE_METHODS: &[&str] = &[
     "DeleteProvider",
     "DeleteProviderProfile",
     "UpdateConfig",
+    "CreateSandboxTemplate",
+    "DeleteSandboxTemplate",
+    "DeleteWorkspace",
+    "AddWorkspaceMember",
+    "RemoveWorkspaceMember",
     "SubmitPolicyAnalysis",
     "ApproveDraftChunk",
     "RejectDraftChunk",
@@ -349,6 +354,23 @@ mod tests {
         assert!(index.is_interceptable("openshell.v1.OpenShell", "ResumeSandbox"));
         assert!(index.is_interceptable("openshell.v1.OpenShell", "UpdateConfig"));
         assert!(index.is_interceptable("openshell.v1.OpenShell", "SubmitPolicyAnalysis"));
+        for (method, input) in [
+            ("CreateSandboxTemplate", "CreateSandboxTemplateRequest"),
+            ("DeleteSandboxTemplate", "DeleteSandboxTemplateRequest"),
+            ("DeleteWorkspace", "DeleteWorkspaceRequest"),
+            ("AddWorkspaceMember", "AddWorkspaceMemberRequest"),
+            ("RemoveWorkspaceMember", "RemoveWorkspaceMemberRequest"),
+        ] {
+            assert!(
+                index.is_interceptable(SERVICE_OPEN_SHELL, method),
+                "{method}"
+            );
+            assert_eq!(
+                index.input_type(SERVICE_OPEN_SHELL, method),
+                Some(format!("openshell.v1.{input}").as_str())
+            );
+        }
+        assert!(!index.is_interceptable(SERVICE_OPEN_SHELL, "CreateWorkspace"));
         assert!(!index.is_interceptable("openshell.v1.OpenShell", "Health"));
         assert!(!index.is_interceptable("openshell.v1.OpenShell", "GetSandbox"));
         assert!(!index.is_interceptable("openshell.v1.OpenShell", "WatchSandbox"));

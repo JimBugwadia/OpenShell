@@ -370,9 +370,22 @@ async fn create_sandbox_replay_preserves_service_urls() {
     );
 }
 
+/// Intercepted methods fingerprint requests with gateway key material.
+fn keyed(mut state: Arc<ServerState>, directory: &tempfile::TempDir) -> Arc<ServerState> {
+    ordinary::tests::configure_key(&mut state, directory);
+    state
+}
+
 async fn exercise_backend(url: &str) {
-    let first = state_for(Store::connect(url).await.unwrap()).await;
-    let second = state_for(Store::connect(url).await.unwrap()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let first = keyed(
+        state_for(Store::connect(url).await.unwrap()).await,
+        &directory,
+    );
+    let second = keyed(
+        state_for(Store::connect(url).await.unwrap()).await,
+        &directory,
+    );
     let req = create(&format!(
         "replay-{}",
         &uuid::Uuid::new_v4().simple().to_string()[..12]
@@ -411,7 +424,10 @@ async fn exercise_backend(url: &str) {
     );
     drop(first);
     drop(second);
-    let restarted = state_for(Store::connect(url).await.unwrap()).await;
+    let restarted = keyed(
+        state_for(Store::connect(url).await.unwrap()).await,
+        &directory,
+    );
     let replay = run(&restarted, authed_request(req.clone())).await.unwrap();
     assert_eq!(replay.metadata().get("openshell-replayed").unwrap(), "true");
     assert_eq!(original, replay.into_inner());
@@ -537,7 +553,8 @@ async fn workspace_create_request_id_is_scoped_to_each_target() {
 
 #[tokio::test]
 async fn workspace_delete_request_id_is_scoped_to_each_target() {
-    let state = test_server_state().await;
+    let directory = tempfile::tempdir().unwrap();
+    let state = keyed(test_server_state().await, &directory);
     let service = crate::grpc::OpenShellService::new(state.clone());
     let request_id = uuid::Uuid::new_v4().to_string();
     let mut requests = Vec::new();
@@ -714,7 +731,8 @@ async fn exercise_expiry_and_uncertainty(state: &Arc<ServerState>) {
 
 #[tokio::test]
 async fn replays_reauthorize_membership_and_admin_grants() {
-    let mut state = test_server_state().await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut state = keyed(test_server_state().await, &directory);
     Arc::get_mut(&mut state).unwrap().admin_role = "openshell-admin".into();
     let req = AddWorkspaceMemberRequest {
         workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
@@ -773,7 +791,8 @@ async fn replays_reauthorize_membership_and_admin_grants() {
 
 #[tokio::test]
 async fn template_replay_stores_only_reference_and_checks_original_version() {
-    let state = test_server_state().await;
+    let directory = tempfile::tempdir().unwrap();
+    let state = keyed(test_server_state().await, &directory);
     // Delete is also routed through the public dispatch adapter.
     let req = DeleteSandboxTemplateRequest {
         name: "missing".into(),
@@ -1336,7 +1355,8 @@ async fn configured_limit_and_replay_window_govern_admission() {
 
 #[tokio::test]
 async fn workspace_replacement_blocks_replay_without_reexecuting_member_removal() {
-    let state = test_server_state().await;
+    let directory = tempfile::tempdir().unwrap();
+    let state = keyed(test_server_state().await, &directory);
     let workspace_req = create("workspace-reuse");
     run(&state, authed_request(workspace_req.clone()))
         .await
@@ -1392,16 +1412,37 @@ async fn workspace_replacement_blocks_replay_without_reexecuting_member_removal(
 }
 
 #[test]
-fn replay_allowlist_remains_outside_interception_and_ids_have_reviewed_wire_tags() {
-    for (method, tag) in [
-        ("CreateWorkspace", 3),
-        ("DeleteWorkspace", 3),
-        ("AddWorkspaceMember", 4),
-        ("RemoveWorkspaceMember", 4),
-        ("CreateSandboxTemplate", 3),
-        ("DeleteSandboxTemplate", 4),
+fn replay_allowlist_ids_have_reviewed_wire_tags_and_intercepted_methods_are_protected() {
+    let interceptable = |method: &str| {
+        openshell_gateway_interceptors::routes::INTERCEPTABLE_METHODS.contains(&method)
+    };
+    for (method, tag, protected) in [
+        ("CreateWorkspace", 3, CreateWorkspaceRequest::PROTECTED),
+        ("DeleteWorkspace", 3, DeleteWorkspaceRequest::PROTECTED),
+        (
+            "AddWorkspaceMember",
+            4,
+            AddWorkspaceMemberRequest::PROTECTED,
+        ),
+        (
+            "RemoveWorkspaceMember",
+            4,
+            RemoveWorkspaceMemberRequest::PROTECTED,
+        ),
+        (
+            "CreateSandboxTemplate",
+            3,
+            CreateSandboxTemplateRequest::PROTECTED,
+        ),
+        (
+            "DeleteSandboxTemplate",
+            4,
+            DeleteSandboxTemplateRequest::PROTECTED,
+        ),
     ] {
-        assert!(!openshell_gateway_interceptors::routes::INTERCEPTABLE_METHODS.contains(&method));
+        // Interceptors can change the effective request, so its fingerprint
+        // must be bound to the admission as well.
+        assert_eq!(interceptable(method), protected, "{method}");
         let descriptor = DESCRIPTORS
             .get_message_by_name(&format!("openshell.v1.{method}Request"))
             .unwrap();
@@ -1409,11 +1450,13 @@ fn replay_allowlist_remains_outside_interception_and_ids_have_reviewed_wire_tags
         assert_eq!(field.number(), tag);
         assert_eq!(field.kind(), prost_reflect::Kind::String);
     }
+    assert!(!interceptable("CreateWorkspace"));
 }
 
 #[tokio::test]
 async fn unrelated_oidc_configuration_does_not_reset_mtls_admission_identity() {
-    let mut state = test_server_state().await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut state = keyed(test_server_state().await, &directory);
     let req = DeleteSandboxTemplateRequest {
         name: "mtls-template".into(),
         workspace_scope: Some(openshell_core::proto::workspace_selector(

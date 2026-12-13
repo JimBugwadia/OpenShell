@@ -225,14 +225,15 @@ Profile imports and updates also preserve their original public diagnostics and
 success flags. Profile declarations, diagnostic source labels, and annotations
 must not contain secrets.
 
-For sandbox, service, provider, profile, and policy/config methods, fingerprints
-use HMAC with domain-separated material derived from the configured gateway JWT
+For every method except `CreateWorkspace`, fingerprints use HMAC with domain-separated material derived from the configured gateway JWT
 private key, or the primary TLS private key when JWT signing is not configured.
 These methods require readable, stable private-key material when you supply an
 ID. Replicas sharing a database must share that material. Changing it makes
 existing protected receipts unavailable until their successful replay window
-expires; unresolved admissions remain protected indefinitely. Workspace,
-membership, and template methods retain their original fingerprint format.
+expires; unresolved admissions remain protected indefinitely. `CreateWorkspace`
+retains its original fingerprint format. Receipts that `DeleteWorkspace`,
+membership, and template methods recorded before they used HMAC fingerprints
+return `REQUEST_REPLAY_UNAVAILABLE`.
 
 Gateway interceptors run their current modification and validation phases on
 every attempt, including replay. They cannot add, remove, or change `request_id`.

@@ -565,7 +565,27 @@ where
                     };
             }
 
-            let intercepted = match interceptors.evaluate_request(&path, &body, &context).await {
+            let prepared = match interceptors.prepare_request(&path, &body, &context).await {
+                Ok(prepared) => prepared,
+                Err(status) => return Ok(status.into_http()),
+            };
+            let mut context = context;
+            if let Some(state) = state.as_ref()
+                && interceptors.wants_current_state(&prepared)
+            {
+                context.validate_current_state = match crate::grpc::interceptor_state::load(
+                    state,
+                    principal.as_ref(),
+                    &path,
+                    prepared.message(),
+                )
+                .await
+                {
+                    Ok(current_state) => current_state,
+                    Err(status) => return Ok(status.into_http()),
+                };
+            }
+            let intercepted = match interceptors.validate_request(prepared, &context).await {
                 Ok(intercepted) => intercepted,
                 Err(status) => return Ok(status.into_http()),
             };
@@ -2283,6 +2303,263 @@ mod tests {
                 .snapshot_provider_profiles(request)
                 .await
         }
+    }
+
+    /// Method and `current_state` of one validate evaluation.
+    type SeenState = (String, Option<serde_json::Value>);
+
+    /// Denies every validated request and records the current state it saw.
+    #[derive(Clone, Default)]
+    struct CurrentStateInterceptor {
+        seen: Arc<Mutex<Vec<SeenState>>>,
+    }
+
+    const CURRENT_STATE_RPCS: &[&str] = &[
+        "openshell.v1.OpenShell/DeleteSandbox",
+        "openshell.v1.OpenShell/UpdateProvider",
+        "openshell.v1.OpenShell/DeleteProvider",
+        "openshell.v1.OpenShell/CreateSandboxTemplate",
+        "openshell.v1.OpenShell/DeleteSandboxTemplate",
+        "openshell.v1.OpenShell/DeleteWorkspace",
+        "openshell.v1.OpenShell/AddWorkspaceMember",
+    ];
+
+    #[tonic::async_trait]
+    impl GatewayInterceptor for CurrentStateInterceptor {
+        async fn describe(
+            &self,
+            request: tonic::Request<DescribeRequest>,
+        ) -> Result<tonic::Response<InterceptorManifest>, tonic::Status> {
+            let mut manifest = PostCommitTestInterceptor(CREATE_SANDBOX_RPC)
+                .describe(request)
+                .await?
+                .into_inner();
+            manifest.bindings = CURRENT_STATE_RPCS
+                .iter()
+                .map(|rpc| InterceptorBinding {
+                    id: format!("guard-{rpc}"),
+                    selector: Some(InterceptorSelector {
+                        rpc: (*rpc).to_string(),
+                        ..Default::default()
+                    }),
+                    phases: vec![GatewayInterceptorPhase::Validate.into()],
+                    failure_policy: "fail_closed".into(),
+                })
+                .collect();
+            Ok(tonic::Response::new(manifest))
+        }
+
+        async fn evaluate(
+            &self,
+            request: tonic::Request<InterceptorEvaluation>,
+        ) -> Result<tonic::Response<InterceptorResult>, tonic::Status> {
+            use openshell_core::proto::gateway_interceptor::v1::interceptor_evaluation::Phase;
+            let request = request.into_inner();
+            let Some(Phase::Validate(validate)) = request.phase else {
+                return Err(tonic::Status::internal("expected validate"));
+            };
+            let current_state = validate
+                .current_state
+                .as_ref()
+                .map(openshell_core::proto_struct::struct_to_json_value);
+            self.seen
+                .lock()
+                .unwrap()
+                .push((request.method, current_state));
+            Ok(tonic::Response::new(InterceptorResult {
+                allowed: false,
+                reason: "guarded".into(),
+                ..Default::default()
+            }))
+        }
+
+        async fn snapshot_provider_profiles(
+            &self,
+            request: tonic::Request<ProviderProfileSnapshotRequest>,
+        ) -> Result<tonic::Response<ProviderProfileSnapshot>, tonic::Status> {
+            PostCommitTestInterceptor(CREATE_SANDBOX_RPC)
+                .snapshot_provider_profiles(request)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_bindings_receive_the_stored_target_as_current_state() {
+        use openshell_core::proto::datamodel::v1::{ObjectMeta, Provider};
+        use openshell_core::proto::{
+            AddWorkspaceMemberRequest, CreateSandboxTemplateRequest, DeleteProviderRequest,
+            DeleteSandboxRequest, DeleteSandboxTemplateRequest, DeleteWorkspaceRequest, Sandbox,
+            UpdateProviderRequest, open_shell_server::OpenShellServer, workspace_selector,
+        };
+
+        let interceptor = CurrentStateInterceptor::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let service = interceptor.clone();
+        let task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(GatewayInterceptorServer::new(service))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let runtime = openshell_gateway_interceptors::initialize(vec![GatewayInterceptorConfig {
+            name: "current-state-test".into(),
+            grpc_endpoint: format!("http://{address}"),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+        let state = crate::grpc::test_support::test_server_state().await;
+        let meta = |id: &str, name: &str| {
+            Some(ObjectMeta {
+                id: id.into(),
+                name: name.into(),
+                workspace: "default".into(),
+                ..Default::default()
+            })
+        };
+        state
+            .store
+            .put_message(&Sandbox {
+                metadata: meta("sb-1", "agent"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .put_message(&Provider {
+                metadata: meta("provider-1", "github"),
+                r#type: "github".into(),
+                credentials: [("GITHUB_TOKEN".to_string(), "secret-value".to_string())].into(),
+                config: [("region".to_string(), "us".to_string())].into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let inner = OpenShellServer::new(OpenShellService::new(state.clone()));
+        let mut service = GatewayInterceptorGrpcService::new(inner, runtime, Some(state));
+        let principal = crate::grpc::test_support::authed_request(())
+            .extensions()
+            .get::<Principal>()
+            .unwrap()
+            .clone();
+        let scope = || Some(workspace_selector("default"));
+        let calls: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "DeleteSandbox",
+                DeleteSandboxRequest {
+                    name: "agent".into(),
+                    workspace_scope: scope(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "DeleteSandbox",
+                DeleteSandboxRequest {
+                    name: "missing".into(),
+                    workspace_scope: scope(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "UpdateProvider",
+                UpdateProviderRequest {
+                    provider: Some(Provider {
+                        metadata: meta("", "github"),
+                        ..Default::default()
+                    }),
+                    workspace_scope: scope(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "DeleteProvider",
+                DeleteProviderRequest {
+                    name: "github".into(),
+                    workspace_scope: scope(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "CreateSandboxTemplate",
+                CreateSandboxTemplateRequest {
+                    workspace_scope: scope(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "DeleteSandboxTemplate",
+                DeleteSandboxTemplateRequest {
+                    name: "missing".into(),
+                    workspace_scope: scope(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "DeleteWorkspace",
+                DeleteWorkspaceRequest {
+                    name: "default".into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "AddWorkspaceMember",
+                AddWorkspaceMemberRequest {
+                    workspace_scope: scope(),
+                    principal_subject: "new-member".into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+        ];
+        for (method, message) in &calls {
+            let request = Request::builder()
+                .uri(format!("/openshell.v1.OpenShell/{method}"))
+                .header("content-type", "application/grpc")
+                .extension(principal.clone())
+                .body(boxed_body_from_bytes(grpc_frame(message)))
+                .unwrap();
+            let response = service.ready().await.unwrap().call(request).await.unwrap();
+            assert_eq!(
+                response.headers().get("grpc-status").unwrap(),
+                "7",
+                "{method}"
+            );
+        }
+
+        let seen = interceptor.seen.lock().unwrap().clone();
+        let state_of = |index: usize| {
+            assert_eq!(seen[index].0, calls[index].0);
+            seen[index].1.clone()
+        };
+        assert_eq!(seen.len(), calls.len());
+        let sandbox = state_of(0).expect("stored sandbox");
+        assert_eq!(sandbox["metadata"]["id"], "sb-1");
+        assert_eq!(sandbox["metadata"]["name"], "agent");
+        assert_eq!(state_of(1), None);
+        for index in [2, 3] {
+            let provider = state_of(index).expect("stored provider");
+            assert_eq!(provider["metadata"]["id"], "provider-1");
+            assert_eq!(provider["type"], "github");
+            assert_eq!(provider["config"]["region"], "us");
+            assert!(provider.get("credentials").is_none());
+            assert!(!provider.to_string().contains("secret-value"));
+        }
+        assert_eq!(state_of(4), None);
+        assert_eq!(state_of(5), None);
+        let workspace = state_of(6).expect("stored workspace");
+        assert_eq!(workspace["metadata"]["name"], "default");
+        assert_eq!(state_of(7), None);
+        task.abort();
     }
 
     #[tokio::test]
