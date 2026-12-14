@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Stored objects sent to gateway interceptors as `validate` current state.
+//! Metadata sent to gateway interceptors as `validate` current state.
 //!
 //! The gateway loads the object an update or delete targets after
 //! `modify_operation`, so the state matches the request that `validate` sees.
-//! A missing object, or a caller that cannot read it, leaves the state unset;
-//! the handler then reports the same error it reports without interceptors.
+//! It sends only the object's `metadata`: no spec, status, or credentials.
+//! For attach and detach, it also sends the provider's metadata under
+//! `provider`. A missing object, or a caller that cannot read it, leaves the
+//! state unset; the handler then reports the same error it reports without
+//! interceptors.
 
-use openshell_core::proto::datamodel::v1::WorkspaceSelector;
+use openshell_core::proto::datamodel::v1::{ObjectMeta, WorkspaceSelector};
 use openshell_core::proto::{
     AddWorkspaceMemberRequest, AttachSandboxProviderRequest, DeleteProviderRequest,
     DeleteSandboxRequest, DeleteSandboxTemplateRequest, DeleteWorkspaceRequest,
@@ -119,13 +122,13 @@ pub async fn load(
         }
         "AttachSandboxProvider" => {
             let req = decode::<AttachSandboxProviderRequest>(message)?;
-            let target = sandbox(&req.sandbox, req.workspace_scope.as_ref());
-            load_target(state, principal, target).await
+            let scope = req.workspace_scope.as_ref();
+            load_attachment(state, principal, &req.sandbox, &req.provider, scope).await
         }
         "DetachSandboxProvider" => {
             let req = decode::<DetachSandboxProviderRequest>(message)?;
-            let target = sandbox(&req.sandbox, req.workspace_scope.as_ref());
-            load_target(state, principal, target).await
+            let scope = req.workspace_scope.as_ref();
+            load_attachment(state, principal, &req.sandbox, &req.provider, scope).await
         }
         "UpdateConfig" => {
             let req = decode::<UpdateConfigRequest>(message)?;
@@ -172,9 +175,14 @@ pub async fn load(
         }
         _ => return Ok(None),
     };
+    unset_when_unreadable(loaded)
+}
+
+/// Treat errors the handler reports itself as unset state.
+fn unset_when_unreadable(
+    loaded: Result<Option<CurrentState>, Status>,
+) -> Result<Option<CurrentState>, Status> {
     match loaded {
-        Ok(state) => Ok(state),
-        // The handler reports these errors itself.
         Err(status)
             if matches!(
                 status.code(),
@@ -186,8 +194,27 @@ pub async fn load(
         {
             Ok(None)
         }
-        Err(status) => Err(status),
+        loaded => loaded,
     }
+}
+
+/// Load the sandbox's metadata, with the provider's under `provider`.
+async fn load_attachment(
+    state: &ServerState,
+    principal: &Principal,
+    sandbox_name: &str,
+    provider_name: &str,
+    scope: Option<&WorkspaceSelector>,
+) -> Result<Option<CurrentState>, Status> {
+    let Some(mut current) = load_target(state, principal, sandbox(sandbox_name, scope)).await?
+    else {
+        return Ok(None);
+    };
+    let provider = load_target(state, principal, Target::Provider(provider_name, scope)).await;
+    if let Some(provider) = unset_when_unreadable(provider)? {
+        current.related.push(("provider".to_string(), provider));
+    }
+    Ok(Some(current))
 }
 
 fn sandbox<'a>(name: &'a str, workspace: Option<&'a WorkspaceSelector>) -> Target<'a> {
@@ -203,6 +230,48 @@ fn encoded(type_name: &str, message: &impl Message) -> CurrentState {
     CurrentState {
         type_name: type_name.to_string(),
         message: message.encode_to_vec(),
+        related: Vec::new(),
+    }
+}
+
+/// Encode an object of the given type that carries only `metadata`.
+fn metadata_only(type_name: &str, metadata: Option<ObjectMeta>) -> CurrentState {
+    match type_name {
+        SANDBOX_TYPE => encoded(
+            type_name,
+            &Sandbox {
+                metadata,
+                ..Default::default()
+            },
+        ),
+        PROVIDER_TYPE => encoded(
+            type_name,
+            &Provider {
+                metadata,
+                ..Default::default()
+            },
+        ),
+        TEMPLATE_TYPE => encoded(
+            type_name,
+            &SandboxWorkloadTemplate {
+                metadata,
+                ..Default::default()
+            },
+        ),
+        WORKSPACE_TYPE => encoded(
+            type_name,
+            &Workspace {
+                metadata,
+                ..Default::default()
+            },
+        ),
+        _ => encoded(
+            type_name,
+            &WorkspaceMember {
+                metadata,
+                ..Default::default()
+            },
+        ),
     }
 }
 
@@ -221,23 +290,21 @@ async fn load_target(
                 MinWorkspaceRole::User,
             )
             .await?;
-            Ok(Some(encoded(SANDBOX_TYPE, &sandbox)))
+            Ok(Some(metadata_only(SANDBOX_TYPE, sandbox.metadata)))
         }
         Target::Provider(name, selector) => {
             let workspace = readable_workspace(state, principal, selector).await?;
-            // Same redaction as public provider responses. The interceptor view
-            // also omits the secret-marked credentials map entirely.
             let provider: Provider =
                 super::provider::get_provider_record(state.store.as_ref(), &workspace, name)
                     .await?;
-            Ok(Some(encoded(PROVIDER_TYPE, &provider)))
+            Ok(Some(metadata_only(PROVIDER_TYPE, provider.metadata)))
         }
         Target::Template(name, selector) => {
             let workspace = readable_workspace(state, principal, selector).await?;
             Ok(
                 get_by_name::<SandboxWorkloadTemplate>(state, &workspace, name)
                     .await?
-                    .map(|template| encoded(TEMPLATE_TYPE, &template)),
+                    .map(|template| metadata_only(TEMPLATE_TYPE, template.metadata)),
             )
         }
         Target::Workspace(name) => {
@@ -254,13 +321,13 @@ async fn load_target(
             .await?;
             Ok(get_by_name::<Workspace>(state, "", name)
                 .await?
-                .map(|workspace| encoded(WORKSPACE_TYPE, &workspace)))
+                .map(|workspace| metadata_only(WORKSPACE_TYPE, workspace.metadata)))
         }
         Target::Member(subject, selector) => {
             let workspace = readable_workspace(state, principal, selector).await?;
             Ok(get_by_name::<WorkspaceMember>(state, &workspace, subject)
                 .await?
-                .map(|member| encoded(MEMBER_TYPE, &member)))
+                .map(|member| metadata_only(MEMBER_TYPE, member.metadata)))
         }
     }
 }

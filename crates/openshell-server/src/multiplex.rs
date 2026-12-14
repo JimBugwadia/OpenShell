@@ -2316,6 +2316,7 @@ mod tests {
 
     const CURRENT_STATE_RPCS: &[&str] = &[
         "openshell.v1.OpenShell/DeleteSandbox",
+        "openshell.v1.OpenShell/AttachSandboxProvider",
         "openshell.v1.OpenShell/UpdateProvider",
         "openshell.v1.OpenShell/DeleteProvider",
         "openshell.v1.OpenShell/CreateSandboxTemplate",
@@ -2387,9 +2388,10 @@ mod tests {
     async fn validate_bindings_receive_the_stored_target_as_current_state() {
         use openshell_core::proto::datamodel::v1::{ObjectMeta, Provider};
         use openshell_core::proto::{
-            AddWorkspaceMemberRequest, CreateSandboxTemplateRequest, DeleteProviderRequest,
-            DeleteSandboxRequest, DeleteSandboxTemplateRequest, DeleteWorkspaceRequest, Sandbox,
-            UpdateProviderRequest, open_shell_server::OpenShellServer, workspace_selector,
+            AddWorkspaceMemberRequest, AttachSandboxProviderRequest, CreateSandboxTemplateRequest,
+            DeleteProviderRequest, DeleteSandboxRequest, DeleteSandboxTemplateRequest,
+            DeleteWorkspaceRequest, Sandbox, UpdateProviderRequest,
+            open_shell_server::OpenShellServer, workspace_selector,
         };
 
         let interceptor = CurrentStateInterceptor::default();
@@ -2423,6 +2425,7 @@ mod tests {
             .store
             .put_message(&Sandbox {
                 metadata: meta("sb-1", "agent"),
+                spec: Some(openshell_core::proto::SandboxSpec::default()),
                 ..Default::default()
             })
             .await
@@ -2460,6 +2463,26 @@ mod tests {
                 "DeleteSandbox",
                 DeleteSandboxRequest {
                     name: "missing".into(),
+                    workspace_scope: scope(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "AttachSandboxProvider",
+                AttachSandboxProviderRequest {
+                    sandbox: "agent".into(),
+                    provider: "github".into(),
+                    workspace_scope: scope(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "AttachSandboxProvider",
+                AttachSandboxProviderRequest {
+                    sandbox: "agent".into(),
+                    provider: "missing".into(),
                     workspace_scope: scope(),
                     ..Default::default()
                 }
@@ -2542,23 +2565,39 @@ mod tests {
             seen[index].1.clone()
         };
         assert_eq!(seen.len(), calls.len());
+        // Only metadata: no spec, status, configuration, or credentials.
+        let only_metadata = |value: &serde_json::Value| {
+            let keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+            assert!(
+                keys.iter()
+                    .all(|key| key == "metadata" || key == "provider"),
+                "{value}"
+            );
+            assert!(!value.to_string().contains("secret-value"));
+        };
         let sandbox = state_of(0).expect("stored sandbox");
         assert_eq!(sandbox["metadata"]["id"], "sb-1");
         assert_eq!(sandbox["metadata"]["name"], "agent");
+        only_metadata(&sandbox);
         assert_eq!(state_of(1), None);
-        for index in [2, 3] {
+        let attach = state_of(2).expect("stored sandbox and provider");
+        assert_eq!(attach["metadata"]["id"], "sb-1");
+        assert_eq!(attach["provider"]["metadata"]["id"], "provider-1");
+        only_metadata(&attach);
+        only_metadata(&attach["provider"]);
+        let attach_missing = state_of(3).expect("stored sandbox");
+        assert!(attach_missing.get("provider").is_none());
+        for index in [4, 5] {
             let provider = state_of(index).expect("stored provider");
             assert_eq!(provider["metadata"]["id"], "provider-1");
-            assert_eq!(provider["type"], "github");
-            assert_eq!(provider["config"]["region"], "us");
-            assert!(provider.get("credentials").is_none());
-            assert!(!provider.to_string().contains("secret-value"));
+            only_metadata(&provider);
         }
-        assert_eq!(state_of(4), None);
-        assert_eq!(state_of(5), None);
-        let workspace = state_of(6).expect("stored workspace");
-        assert_eq!(workspace["metadata"]["name"], "default");
+        assert_eq!(state_of(6), None);
         assert_eq!(state_of(7), None);
+        let workspace = state_of(8).expect("stored workspace");
+        assert_eq!(workspace["metadata"]["name"], "default");
+        only_metadata(&workspace);
+        assert_eq!(state_of(9), None);
         task.abort();
     }
 

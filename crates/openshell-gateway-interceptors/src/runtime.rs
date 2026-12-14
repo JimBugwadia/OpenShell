@@ -42,14 +42,18 @@ pub struct EvaluationContext {
 
 /// Stored gateway object sent as `ValidateEvaluation.current_state`.
 ///
-/// The runtime renders it with the same protobuf JSON view as the proposed
-/// operation, so fields marked secret are omitted.
+/// The gateway sends only the object's metadata. The runtime renders it with
+/// the same protobuf JSON view as the proposed operation, then adds each
+/// related object under its key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CurrentState {
     /// Fully qualified protobuf message name, such as `openshell.v1.Sandbox`.
     pub type_name: String,
     /// Protobuf-encoded message bytes.
     pub message: Vec<u8>,
+    /// Other objects the operation touches, such as the provider of an
+    /// attach, keyed by the field name they appear under.
+    pub related: Vec<(String, Self)>,
 }
 
 /// Request after `modify_operation` and before `validate`.
@@ -391,7 +395,17 @@ fn validate_patch_visibility(
 
 /// Render stored state with the interceptor view, which omits secret fields.
 fn current_state_struct(codec: &ProtoJsonCodec, state: &CurrentState) -> Result<Struct> {
-    json_to_struct(codec.decode_bytes_to_interceptor_json(&state.type_name, &state.message)?)
+    json_to_struct(current_state_json(codec, state)?)
+}
+
+fn current_state_json(codec: &ProtoJsonCodec, state: &CurrentState) -> Result<Value> {
+    let mut value = codec.decode_bytes_to_interceptor_json(&state.type_name, &state.message)?;
+    if let Value::Object(fields) = &mut value {
+        for (key, related) in &state.related {
+            fields.insert(key.clone(), current_state_json(codec, related)?);
+        }
+    }
+    Ok(value)
 }
 
 async fn evaluate_plan(
@@ -998,6 +1012,49 @@ mod tests {
     }
 
     #[test]
+    fn current_state_adds_related_objects_under_their_keys() {
+        use openshell_core::proto::datamodel::v1::ObjectMeta;
+        let codec = ProtoJsonCodec::openshell().unwrap();
+        let meta = |name: &str| {
+            Some(ObjectMeta {
+                name: name.to_string(),
+                labels: HashMap::from([("owner".to_string(), name.to_string())]),
+                ..Default::default()
+            })
+        };
+        let state = CurrentState {
+            type_name: "openshell.v1.Sandbox".to_string(),
+            message: openshell_core::proto::Sandbox {
+                metadata: meta("agent"),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            related: vec![(
+                "provider".to_string(),
+                CurrentState {
+                    type_name: "openshell.datamodel.v1.Provider".to_string(),
+                    message: Provider {
+                        metadata: meta("github"),
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                    related: Vec::new(),
+                },
+            )],
+        };
+
+        let rendered = openshell_core::proto_struct::struct_to_json_value(
+            &current_state_struct(&codec, &state).unwrap(),
+        );
+
+        assert_eq!(rendered["metadata"]["labels"]["owner"], "agent");
+        assert_eq!(
+            rendered["provider"]["metadata"]["labels"]["owner"],
+            "github"
+        );
+    }
+
+    #[test]
     fn current_state_uses_the_interceptor_view_without_secrets() {
         let codec = ProtoJsonCodec::openshell().unwrap();
         let provider = Provider {
@@ -1015,6 +1072,7 @@ mod tests {
         let state = CurrentState {
             type_name: "openshell.datamodel.v1.Provider".to_string(),
             message: provider.encode_to_vec(),
+            related: Vec::new(),
         };
 
         let rendered = openshell_core::proto_struct::struct_to_json_value(
