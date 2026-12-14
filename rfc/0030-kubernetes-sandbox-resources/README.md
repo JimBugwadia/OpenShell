@@ -316,15 +316,18 @@ prevents that with one ownership rule:
 > manager owns only the objects it creates, in the kinds you grant it.
 > Everyone else can read objects and run commands in sandboxes.
 
-Ownership is decided by names, so the sandbox guard needs no storage and no
-gateway lookup:
+Ownership comes from names the controller declares and from an owner label
+on everything else, so the sandbox guard needs no storage of its own:
 
 - **Declared names** belong to the controller: each sandbox's gateway name,
   each template's revisions `<name>-r<N>`, and each provider's name, in the
-  workspace of the resource's namespace.
-- **Other names** in a managed workspace belong to the scoped manager whose
-  `namePrefix` they start with, for the kinds in its `scopes`. Prefixes can't
-  overlap, so each name has at most one owner.
+  workspace of the resource's namespace. The guard reads them from its cache
+  of Kubernetes resources.
+- **Other objects** in a managed workspace belong to the scoped manager named
+  by their `kubernetes.openshell.ai/manager` label, for the kinds in its
+  `scopes`. A manager must set the label to its own name when it creates an
+  object, and can't change it later, so each object has at most one owner.
+  The controller labels its own objects `sandbox-controller`.
 - **Everything else** is read-only in a managed workspace, except for
   break-glass operations. This includes names that no resource declares, and
   service exposures and policy draft approvals on declared sandboxes.
@@ -349,10 +352,10 @@ metadata:
   name: agents                  # the gateway workspace
 spec:
   managers:
-  - provider: mtls
+  - name: session-broker        # the value of its objects' owner label
+    provider: mtls
     subject: session-api
     scopes: [providers]
-    namePrefix: session-
   breakGlass:
     roles: [openshell-admin]
     operations: [StopSandbox, DeleteSandbox]
@@ -360,19 +363,20 @@ status:
   namespace: agents
   enforcement:
     mode: Guard                 # DetectOnly, Guard, or Unknown
-  conditions: [...]
 ```
 
+- **`name`** is the value the manager sets in the
+  `kubernetes.openshell.ai/manager` label of each object it creates. Names
+  are unique in a workspace, and `sandbox-controller` is reserved.
 - **`provider` and `subject`** identify the caller the way the gateway's
   authentication does: the client certificate CN for `mtls`, and the token's
   `sub` claim for `oidc`.
 - **`scopes`** lists the kinds the manager may write: `sandboxes`,
   `templates`, or `providers`. `providers` also lets the manager attach and
-  detach its own providers on any sandbox in the workspace, including
+  detach the providers it owns on any sandbox in the workspace, including
   declared ones. The controller leaves providers it didn't attach alone.
-- **`namePrefix`** is required and marks the names the manager owns. The
-  controller reports `Valid=False` and the guard ignores the entry if a prefix
-  overlaps another one or a declared name.
+- Each identity can be only one manager. A manager can't create a name that
+  the controller declares.
 
 #### Break glass
 
@@ -413,6 +417,15 @@ doesn't change requests.
 - **How it knows the caller.** The gateway passes the authenticated
   principal. The guard matches its provider and subject against the
   controller's identity and the managers, and its roles against break glass.
+- **How it knows the owner.** For a create, it checks the owner label in the
+  request. For other writes by a scoped manager, it reads the label from
+  `current_state` when the gateway sends it, and otherwise from the gateway
+  with `GetSandbox`, `GetProvider`, or `GetSandboxTemplate`, using the
+  controller's credentials. An attach or detach names only the provider, so
+  the guard always looks it up;
+  https://github.com/ai-openshell/openshell/issues/6527 asks the gateway to
+  send the provider's state instead. A failed lookup fails closed. Writes by
+  the controller, by everyone else, and to declared names need no lookup.
 - **What it sees.** Today the framework lets interceptors see sandbox,
   provider, and policy writes, but not template, workspace, or membership
   writes, and it doesn't pass an object's current state. A small core change
@@ -873,6 +886,16 @@ a requirement. Its costs are the guard in the write path and the race that
 the interceptor change closes. Gateway-native managers remain a follow-up,
 with the same fields as `OpenShellWorkspace`, if users outside Kubernetes
 need them.
+
+### Name prefixes for scoped managers
+
+An earlier draft gave each scoped manager a required `namePrefix` and decided
+ownership from the name alone. That needed no gateway lookups and worked with
+released gateways. It turned names into an access-control mechanism: every
+manager had to follow a naming rule, administrators had to keep prefixes from
+overlapping, and nothing recorded the owner on the object. Gateway objects
+already carry labels, and tools that manage OpenShell from Git already record
+ownership in them, so the design uses an owner label instead.
 
 ### A policy engine instead of the guard
 
