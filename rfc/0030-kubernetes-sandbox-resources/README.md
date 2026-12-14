@@ -312,32 +312,34 @@ Two writers changing the same gateway object cause split-brain: each undoes
 the other's change, or one deletes what the other declared. The design
 prevents that with one ownership rule:
 
-> The controller owns every name that its resources declare. Each other
-> manager owns only the objects it creates, in the kinds you grant it.
-> Everyone else can read objects and run commands in sandboxes.
+> Each manager owns the objects it creates. The controller is one manager;
+> other managers own only the kinds you grant them. Everyone else can read
+> objects and run commands in sandboxes.
 
-Ownership comes from names the controller declares and from an owner label
-on everything else, so the sandbox guard needs no storage of its own:
+An immutable owner label records ownership on each object, so the sandbox
+guard needs no storage of its own:
 
-- **Declared names** belong to the controller: each sandbox's gateway name,
-  each template's revisions `<name>-r<N>`, and each provider's name, in the
-  workspace of the resource's namespace. The guard reads them from its cache
-  of Kubernetes resources.
-- **Other objects** in a managed workspace belong to the scoped manager named
-  by their `kubernetes.openshell.ai/manager` label, for the kinds in its
-  `scopes`. A manager must set the label to its own name when it creates an
-  object, and can't change it later, so each object has at most one owner.
-  The controller labels its own objects `sandbox-controller`.
-- **Everything else** is read-only in a managed workspace, except for
-  break-glass operations. This includes names that no resource declares, and
-  service exposures and policy draft approvals on declared sandboxes.
+- **Every create carries its creator's label.** A manager sets
+  `kubernetes.openshell.ai/manager` to its own name on each sandbox, template,
+  and provider it creates. The controller's name is `sandbox-controller`.
+- **The label never changes.** The gateway can't update a provider's or
+  template's labels, and the guard rejects a sandbox update that changes or
+  removes the label. So each object has exactly one owner for its lifetime.
+- **Only the owner changes an object.** Everyone else, including other
+  managers, can only read it, except for break-glass operations. An object
+  without the label has no owner, so only break glass can change it. Service
+  exposures and policy draft approvals count as changes to their sandbox.
   Connecting to sandboxes, provider profiles, and gateway-wide settings
   aren't governed.
+
+If someone else creates a name before the controller does, the controller's
+create fails, and the controller reports the conflict instead of taking the
+object over.
 
 A workspace is managed when a namespace that the controller serves maps to it.
 Workspaces that no labeled namespace uses aren't affected.
 
-#### Scoped managers
+#### Other managers
 
 Without configuration, the controller is the only manager. To let another
 service, such as one that creates a provider for each user session, write in
@@ -373,16 +375,15 @@ status:
   `sub` claim for `oidc`.
 - **`scopes`** lists the kinds the manager may write: `sandboxes`,
   `templates`, or `providers`. `providers` also lets the manager attach and
-  detach the providers it owns on any sandbox in the workspace, including
-  declared ones. The controller leaves providers it didn't attach alone.
-- Each identity can be only one manager. A manager can't create a name that
-  the controller declares.
+  detach the providers it owns on any sandbox in the workspace, including the
+  controller's. The controller leaves providers it didn't attach alone.
+- Each identity can be only one manager.
 
 #### Break glass
 
-Operators sometimes need to stop or delete a declared sandbox in an
+Operators sometimes need to stop or delete a sandbox they don't own in an
 emergency. `spec.breakGlass` lists the gateway roles that may do so, and the
-operations they may run on declared objects. The chart value
+operations they may run on objects they don't own. The chart value
 `guard.breakGlass` sets the default for workspaces without an
 `OpenShellWorkspace`: role `openshell-admin`, operations `StopSandbox` and
 `DeleteSandbox`. Set `operations: []` to turn break glass off. The controller
@@ -418,14 +419,15 @@ doesn't change requests.
   principal. The guard matches its provider and subject against the
   controller's identity and the managers, and its roles against break glass.
 - **How it knows the owner.** For a create, it checks the owner label in the
-  request. For other writes by a scoped manager, it reads the label from
+  request. For other writes by a manager, it reads the label from
   `current_state` when the gateway sends it, and otherwise from the gateway
   with `GetSandbox`, `GetProvider`, or `GetSandboxTemplate`, using the
-  controller's credentials. An attach or detach names only the provider, so
-  the guard always looks it up;
-  https://github.com/ai-openshell/openshell/issues/6527 asks the gateway to
-  send the provider's state instead. A failed lookup fails closed. Writes by
-  the controller, by everyone else, and to declared names need no lookup.
+  controller's credentials. A failed lookup fails closed. Callers that
+  aren't managers are rejected without a lookup.
+  https://github.com/ai-openshell/openshell/issues/6528 asks the gateway to
+  send the current metadata, not the full object, of each object a write
+  touches, including the provider of an attach or detach, so the guard
+  needn't look anything up.
 - **What it sees.** Today the framework lets interceptors see sandbox,
   provider, and policy writes, but not template, workspace, or membership
   writes, and it doesn't pass an object's current state. A small core change
@@ -456,9 +458,9 @@ to manage templates and providers.
 #### Policy advisor drafts
 
 Approving a policy advisor draft changes a running sandbox's policy. With the
-guard, it's rejected for declared sandboxes. Without the guard, it's reported
-as drift. To allow a rule for a declared sandbox, add it to the sandbox's
-policy in Git.
+guard, it's rejected for the controller's sandboxes. Without the guard, it's
+reported as drift. To allow a rule for a declared sandbox, add it to the
+sandbox's policy in Git.
 
 ### Drift detection
 
@@ -893,9 +895,12 @@ An earlier draft gave each scoped manager a required `namePrefix` and decided
 ownership from the name alone. That needed no gateway lookups and worked with
 released gateways. It turned names into an access-control mechanism: every
 manager had to follow a naming rule, administrators had to keep prefixes from
-overlapping, and nothing recorded the owner on the object. Gateway objects
-already carry labels, and tools that manage OpenShell from Git already record
-ownership in them, so the design uses an owner label instead.
+overlapping, and nothing recorded the owner on the object. A later draft
+judged the controller's objects by the names its resources declare and other
+managers' objects by label, which was two rules for one question. Gateway
+objects already carry labels, and tools that manage OpenShell from Git
+already record ownership in them, so every object now carries an immutable
+owner label.
 
 ### A policy engine instead of the guard
 
@@ -903,9 +908,9 @@ Kyverno, Gatekeeper, and ValidatingAdmissionPolicy check Kubernetes requests,
 not gateway API calls, so they can't stop a CLI write. Cedar in OpenShell
 evaluates sandbox policy, not gateway authorization. A general policy engine
 running as a gateway interceptor could replace the guard, but it would need
-the controller's view of which names each namespace declares. The guard
-supplies that view, and a generic CEL interceptor can follow if other uses
-appear.
+the workspace's managers and break glass from Kubernetes, and owner labels
+from the gateway. The guard supplies both, and a generic CEL interceptor can
+follow if other uses appear.
 
 ## Prior art
 
