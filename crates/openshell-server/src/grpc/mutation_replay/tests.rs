@@ -1447,9 +1447,6 @@ fn interceptable_replay_methods_guard_transformations_and_ids_have_reviewed_wire
             "{method}"
         );
     }
-    assert!(
-        !openshell_gateway_interceptors::routes::INTERCEPTABLE_METHODS.contains(&"CreateWorkspace")
-    );
     for (method, tag) in [
         ("CreateWorkspace", 3),
         ("DeleteWorkspace", 3),
@@ -1499,6 +1496,66 @@ async fn template_retry_with_a_changed_interceptor_transformation_does_not_repla
     assert_eq!(
         reason(&run(&state, intercepted(effective)).await.unwrap_err()),
         "REQUEST_REPLAY_UNAVAILABLE"
+    );
+}
+
+#[tokio::test]
+async fn template_admission_recorded_before_protection_is_unavailable_and_not_reexecuted() {
+    let state = test_server_state().await;
+    let req = DeleteSandboxTemplateRequest {
+        name: "legacy-template".into(),
+        workspace_scope: Some(openshell_core::proto::workspace_selector(
+            "default".to_string(),
+        )),
+        allow_missing: true,
+        request_id: uuid::Uuid::new_v4().to_string(),
+    };
+    run(&state, authed_request(req.clone())).await.unwrap();
+    // Rewrite the admission as a gateway without protection recorded it.
+    let row = state
+        .store
+        .list_by_type_after(OBJECT_TYPE, None, 1)
+        .await
+        .unwrap()
+        .remove(0);
+    let mut admission: Admission = serde_json::from_slice(&row.payload).unwrap();
+    assert!(admission.protection.is_some());
+    admission.protection = None;
+    admission.payload_hash = fingerprint(&req).unwrap();
+    state
+        .store
+        .put_if(
+            OBJECT_TYPE,
+            &row.id,
+            &row.name,
+            &row.workspace,
+            &serde_json::to_vec(&admission).unwrap(),
+            None,
+            WriteCondition::MatchResourceVersion(row.resource_version),
+        )
+        .await
+        .unwrap();
+    let replacement = SandboxWorkloadTemplate {
+        metadata: Some(ObjectMeta {
+            id: "legacy-replacement".into(),
+            name: req.name.clone(),
+            workspace: "default".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.store.put_message(&replacement).await.unwrap();
+    assert_eq!(
+        reason(&run(&state, authed_request(req)).await.unwrap_err()),
+        "REQUEST_REPLAY_UNAVAILABLE"
+    );
+    assert!(
+        state
+            .store
+            .get_message::<SandboxWorkloadTemplate>(replacement.object_id())
+            .await
+            .unwrap()
+            .is_some()
     );
 }
 

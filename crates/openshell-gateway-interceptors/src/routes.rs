@@ -354,6 +354,19 @@ mod tests {
         assert!(index.is_interceptable("openshell.v1.OpenShell", "ResumeSandbox"));
         assert!(index.is_interceptable("openshell.v1.OpenShell", "UpdateConfig"));
         assert!(index.is_interceptable("openshell.v1.OpenShell", "SubmitPolicyAnalysis"));
+        for method in [
+            "CreateSandboxTemplate",
+            "DeleteSandboxTemplate",
+            "DeleteWorkspace",
+            "AddWorkspaceMember",
+            "RemoveWorkspaceMember",
+        ] {
+            assert!(
+                index.is_interceptable(SERVICE_OPEN_SHELL, method),
+                "{method}"
+            );
+        }
+        assert!(!index.is_interceptable(SERVICE_OPEN_SHELL, "CreateWorkspace"));
         assert!(!index.is_interceptable("openshell.v1.OpenShell", "Health"));
         assert!(!index.is_interceptable("openshell.v1.OpenShell", "GetSandbox"));
         assert!(!index.is_interceptable("openshell.v1.OpenShell", "WatchSandbox"));
