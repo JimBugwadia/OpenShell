@@ -25,7 +25,9 @@ use openshell_core::{
     Config,
     proto::{Provider, UpdateProviderRequest},
 };
-use openshell_gateway_interceptors::{EvaluationContext, GatewayInterceptorRuntime};
+use openshell_gateway_interceptors::{
+    CurrentStateSource, EvaluationContext, GatewayInterceptorRuntime,
+};
 use prost::Message;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -620,7 +622,19 @@ where
                     };
             }
 
-            let intercepted = match interceptors.evaluate_request(&path, &body, &context).await {
+            let current_state = state.as_deref().map(|state| {
+                crate::interceptor_current_state::GatewayCurrentState {
+                    state,
+                    principal: principal.as_ref(),
+                }
+            });
+            let current_state = current_state
+                .as_ref()
+                .map(|source| -> &dyn CurrentStateSource { source });
+            let intercepted = match interceptors
+                .evaluate_request_with_current_state(&path, &body, &context, current_state)
+                .await
+            {
                 Ok(intercepted) => intercepted,
                 Err(status) => return Ok(status.into_http()),
             };
@@ -2594,6 +2608,188 @@ mod tests {
         assert_eq!(denied.headers().get("grpc-status").unwrap(), "7");
         assert_eq!(interceptor.validations.load(Ordering::SeqCst), 3);
         assert_eq!(interceptor.observations.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+
+    /// Validate binding that records each evaluation and denies it, so the
+    /// handler never runs.
+    #[derive(Clone, Default)]
+    struct CurrentStateTestInterceptor {
+        evaluations: Arc<Mutex<Vec<InterceptorEvaluation>>>,
+    }
+
+    #[tonic::async_trait]
+    impl GatewayInterceptor for CurrentStateTestInterceptor {
+        async fn describe(
+            &self,
+            request: tonic::Request<DescribeRequest>,
+        ) -> Result<tonic::Response<InterceptorManifest>, tonic::Status> {
+            let mut manifest =
+                PostCommitTestInterceptor("openshell.v1.OpenShell/AttachSandboxProvider")
+                    .describe(request)
+                    .await?
+                    .into_inner();
+            manifest.bindings[0].phases = vec![
+                GatewayInterceptorPhase::ModifyOperation.into(),
+                GatewayInterceptorPhase::Validate.into(),
+            ];
+            Ok(tonic::Response::new(manifest))
+        }
+
+        async fn evaluate(
+            &self,
+            request: tonic::Request<InterceptorEvaluation>,
+        ) -> Result<tonic::Response<InterceptorResult>, tonic::Status> {
+            let evaluation = request.into_inner();
+            let validate = matches!(
+                evaluation.phase,
+                Some(
+                    openshell_core::proto::gateway_interceptor::v1::interceptor_evaluation::Phase::Validate(_)
+                )
+            );
+            self.evaluations.lock().unwrap().push(evaluation);
+            Ok(tonic::Response::new(InterceptorResult {
+                allowed: !validate,
+                reason: "recorded".into(),
+                status_code: "PERMISSION_DENIED".into(),
+                ..Default::default()
+            }))
+        }
+
+        async fn snapshot_provider_profiles(
+            &self,
+            request: tonic::Request<ProviderProfileSnapshotRequest>,
+        ) -> Result<tonic::Response<ProviderProfileSnapshot>, tonic::Status> {
+            PostCommitTestInterceptor(CREATE_SANDBOX_RPC)
+                .snapshot_provider_profiles(request)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_receives_current_metadata_of_touched_objects() {
+        use openshell_core::proto::gateway_interceptor::v1::interceptor_evaluation::Phase;
+        use openshell_core::proto::{
+            AttachSandboxProviderRequest, Provider, Sandbox, SandboxSpec,
+            datamodel::v1::ObjectMeta, open_shell_server::OpenShellServer,
+        };
+
+        let interceptor = CurrentStateTestInterceptor::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let service = interceptor.clone();
+        let task = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(GatewayInterceptorServer::new(service))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        let runtime = openshell_gateway_interceptors::initialize(vec![GatewayInterceptorConfig {
+            name: "current-state-test".into(),
+            grpc_endpoint: format!("http://{address}"),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+        let state = crate::grpc::test_support::test_server_state().await;
+        let labels = || {
+            std::collections::HashMap::from([(
+                "example.com/owner".to_string(),
+                "user-42".to_string(),
+            )])
+        };
+        state
+            .store
+            .put_message(&Sandbox {
+                metadata: Some(ObjectMeta {
+                    id: "sb-1".into(),
+                    name: "dev-1".into(),
+                    workspace: "default".into(),
+                    labels: labels(),
+                    ..Default::default()
+                }),
+                spec: Some(SandboxSpec {
+                    providers: vec!["spec-only-provider".into()],
+                    ..Default::default()
+                }),
+                host_key_fingerprint: "SHA256:fingerprint-value".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .put_message(&Provider {
+                metadata: Some(ObjectMeta {
+                    id: "pr-1".into(),
+                    name: "llm".into(),
+                    workspace: "default".into(),
+                    labels: labels(),
+                    ..Default::default()
+                }),
+                r#type: "openai".into(),
+                credentials: std::collections::HashMap::from([(
+                    "OPENAI_API_KEY".into(),
+                    "sk-secret-value".into(),
+                )]),
+                config: std::collections::HashMap::from([("region".into(), "config-value".into())]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let inner = OpenShellServer::new(OpenShellService::new(state.clone()));
+        let mut service = GatewayInterceptorGrpcService::new(inner, runtime, Some(state));
+        let principal = crate::grpc::test_support::authed_request(())
+            .extensions()
+            .get::<Principal>()
+            .unwrap()
+            .clone();
+        let input = AttachSandboxProviderRequest {
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                "default".to_string(),
+            )),
+            sandbox: "dev-1".into(),
+            provider: "llm".into(),
+            ..Default::default()
+        };
+        let request = Request::builder()
+            .uri("/openshell.v1.OpenShell/AttachSandboxProvider")
+            .header("content-type", "application/grpc")
+            .extension(principal)
+            .body(boxed_body_from_bytes(grpc_frame(&input.encode_to_vec())))
+            .unwrap();
+
+        let response = service.ready().await.unwrap().call(request).await.unwrap();
+        assert_eq!(response.headers().get("grpc-status").unwrap(), "7");
+
+        let evaluations = interceptor.evaluations.lock().unwrap().clone();
+        assert_eq!(evaluations.len(), 2);
+        let Some(Phase::Validate(validate)) = evaluations[1].phase.clone() else {
+            panic!("expected a validate evaluation");
+        };
+        let current_state =
+            openshell_core::proto_struct::struct_to_json_value(&validate.current_state.unwrap());
+        for (kind, id, name) in [("sandbox", "sb-1", "dev-1"), ("provider", "pr-1", "llm")] {
+            let metadata = &current_state[kind];
+            assert_eq!(metadata["id"], id);
+            assert_eq!(metadata["name"], name);
+            assert_eq!(metadata["workspace"], "default");
+            assert_eq!(metadata["labels"]["example.com/owner"], "user-42");
+            assert!(metadata["resourceVersion"].is_string());
+        }
+        assert_eq!(current_state.as_object().unwrap().len(), 2);
+        let rendered = current_state.to_string();
+        for leaked in [
+            "spec-only-provider",
+            "fingerprint-value",
+            "sk-secret-value",
+            "OPENAI_API_KEY",
+            "config-value",
+            "openai",
+        ] {
+            assert!(!rendered.contains(leaked), "current_state leaked {leaked}");
+        }
         task.abort();
     }
 

@@ -55,6 +55,41 @@ Each `InterceptorEvaluation` identifies the configured interceptor, manifest bin
 
 The interceptor returns an `InterceptorResult` with an allow or deny decision, an optional denial status and reason, JSON patches during `modify_operation`, and non-secret log annotations.
 
+## Read Current Object Metadata in Validate
+
+When an operation writes existing objects, `ValidateEvaluation.current_state` carries the current `ObjectMeta` of each object, keyed by object kind. Use it to check ownership labels or annotations without calling the gateway back.
+
+```json
+{
+  "sandbox": {
+    "id": "6f1c...",
+    "name": "dev-1",
+    "workspace": "agents",
+    "labels": { "example.com/owner": "user-42" },
+    "resourceVersion": "12"
+  },
+  "provider": {
+    "id": "91ab...",
+    "name": "user-42-llm",
+    "workspace": "agents",
+    "labels": { "example.com/owner": "user-42" },
+    "resourceVersion": "3"
+  }
+}
+```
+
+| Key               | RPCs                                                                                                                                                                                                                                                                                    |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sandbox`         | `AttachSandboxProvider`, `DetachSandboxProvider`, `DeleteSandbox`, `StopSandbox`, `StartSandbox`, `SuspendSandbox`, `ResumeSandbox`, `UpdateSandbox`, `CreateSshSession`, `ExposeService`, `DeleteService`, sandbox-scoped `UpdateConfig`, `SubmitPolicyAnalysis`, and the draft chunk RPCs |
+| `provider`        | `AttachSandboxProvider`, `DetachSandboxProvider`, `UpdateProvider`, `ConfigureProviderRefresh`, `RotateProviderCredential`, `DeleteProviderRefresh`, and `DeleteProvider`                                                                                                                 |
+| `sandboxTemplate` | `DeleteSandboxTemplate`, when it is interceptable                                                                                                                                                                                                                                      |
+
+The values use the protobuf JSON form of `ObjectMeta`, so `resourceVersion` is a string and empty fields are omitted. `current_state` never contains spec, status, or credential fields.
+
+The gateway reads the metadata after `modify_operation`, so it describes the objects that the final operation names. If an object doesn't exist, its key is absent. For RPCs that don't write an existing object, such as `CreateSandbox` or a global `UpdateConfig`, `current_state` is unset.
+
+The gateway reads the metadata immediately before `validate`, and the handler reads the object again when it applies the operation. A concurrent write can change the object between the two reads. If your decision depends on the exact revision, compare `resourceVersion`, and ask clients to set `expected_resource_version` on RPCs that support it.
+
 ## Declare and Authorize Bindings
 
 The interceptor declares bindings in its `InterceptorManifest` returned by `Describe`. Each binding selects one public OpenShell RPC and one or more phases. The gateway validates these declarations at startup against its compiled protobuf descriptors and explicit interceptable RPC allowlist.
@@ -184,7 +219,7 @@ The gateway emits structured evaluation logs containing the interceptor name, bi
 ## Current Limitations
 
 - Only explicitly allowlisted unary write RPCs are interceptable. New gateway RPCs are non-interceptable until added to the allowlist.
-- `current_state` is available only in the `validate` contract. The gateway does not yet populate it with method-specific state.
+- `current_state` is available only in the `validate` contract and contains only object metadata.
 - Registration changes require a gateway restart.
 - Service health checks and runtime registration are not available. [Extension Authentication](/extensibility/overview#current-limitations) lists authentication limitations.
 - Interceptors cannot receive or mutate protobuf fields marked secret.
