@@ -48,6 +48,11 @@ pub const INTERCEPTABLE_METHODS: &[&str] = &[
     "EditDraftChunk",
     "UndoDraftChunk",
     "ClearDraftChunks",
+    "CreateSandboxTemplate",
+    "DeleteSandboxTemplate",
+    "DeleteWorkspace",
+    "AddWorkspaceMember",
+    "RemoveWorkspaceMember",
 ];
 
 #[derive(Debug, Clone)]
