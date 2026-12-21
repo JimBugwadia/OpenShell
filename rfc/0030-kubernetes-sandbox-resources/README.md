@@ -40,18 +40,15 @@ API that the CLI and SDKs use. It doesn't create pods or other compute
 resources.
 
 Each namespace that opts in maps to one gateway workspace. The controller
-always detects and reports drift: changes made in the gateway that differ from
-what it applied. An optional gateway interceptor, the sandbox guard, ships with
-the controller and prevents those changes. With the guard, only the controller
-can change the objects that a namespace declares, and other services that you
-list can change only objects of the kinds you grant them. Everyone else can
-still read the objects, connect to sandboxes, and run commands in them.
+reports drift: gateway changes that differ from what it applied. An optional
+gateway interceptor, the sandbox guard, prevents those changes. With the guard,
+only an object's owner can change it, and everyone else can still read objects
+and run commands in sandboxes.
 
-The design is layered outside the gateway. It needs no new gateway settings
-and no gateway storage, so it works with released gateways and follows its own
-release cycle. The only core changes are small ones: letting interceptors see
-template, workspace, and membership writes, and passing them the metadata of
-the objects a write changes.
+The controller needs no new gateway settings or storage, so it works with
+released gateways and has its own release cycle. The only core change lets
+interceptors see template, workspace, and membership writes, and the current
+metadata of the objects a write changes.
 
 ## Motivation
 
@@ -72,18 +69,10 @@ Those scripts miss what Kubernetes provides for other workloads:
   and ValidatingAdmissionPolicy don't run, and Kubernetes audit logs don't
   record changes.
 
-The Kubernetes compute driver creates `agents.x-k8s.io/Sandbox` objects, but
-those describe pods and the driver owns them. They don't include policy,
-providers, or templates.
-
 <https://github.com/ai-openshell/openshell/issues/5062> proposed serving
 sandboxes from an aggregated API server in the gateway. Reviewers preferred
-custom resources and a controller that calls the gateway API. A controller
-supports more than one gateway per cluster, needs no change to gateway
-storage, and works with `kubectl wait`, admission policy, and GitOps health
-checks. This RFC describes that design. It adds a public Kubernetes API and
-components that operators install and run, built on the gateway's existing
-public API and interceptor framework.
+custom resources and a controller that calls the gateway API; see
+[Alternatives](#alternatives).
 
 ## Non-goals
 
@@ -96,14 +85,10 @@ public API and interceptor framework.
   workspaces, never become Kubernetes resources, so etcd grows with the number
   of declared agents, not with traffic.
 - **Creating or adopting workspaces.** A platform administrator creates each
-  workspace and grants the controller access to it, so the controller doesn't
-  need the platform admin role. Adopting a workspace that people already use,
-  with its existing objects, can come later.
-- **Ownership in the gateway.** Gateway-native workspace managers can come
-  later; see
-  [Workspace managers in the gateway](#workspace-managers-in-the-gateway).
-- **Declarative apply in the CLI and SDKs.** An `openshell apply -f` command is
-  possible later work.
+  workspace; adopting one that people already use can come later.
+- **Gateway-side ownership or apply.** Gateway-native workspace managers and an
+  `openshell apply -f` command can come later; see
+  [Alternatives](#alternatives).
 - **Rollout strategies.** No canaries, session migration, or zero-downtime
   replacement. Delivery tools handle those.
 - **A policy resource, templates shared across namespaces, sandbox sets, and
@@ -137,23 +122,14 @@ graph LR
   gateway outside Kubernetes works unchanged.
 - **It uses only the public API.** It calls the same gRPC methods as the CLI
   and has no access to the gateway database or the compute driver.
-- **It has its own identity.** It authenticates to the gateway with its own
-  mTLS client certificate, `CN=openshell-sandbox-controller`. It uses its
-  Kubernetes ServiceAccount only for the Kubernetes API.
-- **It runs separately from the gateway.** It's a Deployment with
-  Lease-based leader election, in its own Helm chart. It can run in the
-  gateway's cluster or another one, and you upgrade it separately.
-- **It lives in its own repository.** The controller is named
-  `openshell-sandbox-controller` and is written in Go with controller-runtime
-  and the published [Go SDK](https://github.com/ai-openshell/sdk-go), in a new
-  `ai-openshell/kubernetes-controllers` repository. A gateway operator,
-  proposed in <https://github.com/ai-openshell/openshell/issues/5847>, can
-  later share that repository as a separate Go module. The compute driver
-  and the gateway's Helm chart stay in the core repository.
-- **Enforcement is optional and separate.** The sandbox guard is a gateway
-  interceptor in the same repository and chart. Without it, the controller
-  reports drift; with it, the gateway rejects conflicting writes. See
-  [Ownership and enforcement](#ownership-and-enforcement).
+- **It has its own identity.** It authenticates to the gateway with its own mTLS
+  client certificate, `CN=openshell-sandbox-controller`, and uses its Kubernetes
+  ServiceAccount only for the Kubernetes API.
+- **It runs separately from the gateway.** It's a Go Deployment with Lease-based
+  leader election, built with controller-runtime and the published [Go
+  SDK](https://github.com/ai-openshell/sdk-go), and installed from its own Helm
+  chart in the `ai-openshell/kubernetes-controllers` repository. It can run in
+  the gateway's cluster or another one.
 
 ### Resources
 
@@ -161,10 +137,8 @@ The three main resources are namespaced, in API group `sandbox.openshell.ai`,
 version `v1alpha1`. A fourth, optional, cluster-scoped resource,
 `OpenShellWorkspaceConfig`, configures ownership; see [Ownership and
 enforcement](#ownership-and-enforcement). Kubernetes labels, annotations, and
-finalizers use the `openshell.ai/` prefix. Labels on gateway objects use
-`kubernetes.openshell.ai/`. The gateway operator's resources use their own
-group, `operator.openshell.ai`, so each component's chart owns all the CRDs in
-one group.
+finalizers use the `openshell.ai/` prefix, and labels on gateway objects use
+`kubernetes.openshell.ai/`.
 
 | Resource | Short name | Gateway object |
 |---|---|---|
@@ -217,23 +191,17 @@ spec:
 `restartPolicy`; `serviceExposures`; and an inline `policy`. It adds
 `stopped` and `minReadySeconds`.
 
-- You can change `providers`, `policy`, `stopped`, and `minReadySeconds`.
-  The controller attaches or detaches providers,
-  applies the policy, and stops or starts the sandbox. The sandbox keeps its
-  ID.
-- The controller attaches and detaches only the providers in `spec.providers`.
-  It leaves alone providers that another manager attached; see
-  [Ownership and enforcement](#ownership-and-enforcement).
+- You can change `providers`, `policy`, `stopped`, and `minReadySeconds`, and
+  the sandbox keeps its ID. The controller attaches and detaches only the
+  providers in `spec.providers`, and leaves alone those that another manager
+  attached.
 - You can't change `templateRef`, `workload`, `command`, `restartPolicy`, or
   `serviceExposures`, because they apply only when the sandbox starts. A CEL
   rule in the CRD rejects changes to them, so `kubectl apply` fails instead of
-  being ignored. To run a different workload, create a new resource.
-
-An existing sandbox keeps the template revision it started with when its
-template publishes a new one, and `status.templateRevision` shows that
-revision. To move it to the new revision, create a new resource. Updating
-sandboxes in place is a follow-up; see
-[Implementation plan](#implementation-plan).
+  being ignored.
+- A sandbox keeps the template revision it started with, which
+  `status.templateRevision` shows. To run a different workload or revision,
+  create a new resource.
 
 **`OpenShellSandboxTemplate`** holds the image and workload settings, so Git
 has the reviewed workload, not only its name. Gateway templates can't be
@@ -242,18 +210,11 @@ changed, so the controller publishes each spec change as a new revision,
 keep theirs. `status.currentRevision` shows the latest. A `templateRef` can
 also name a gateway template that has no resource.
 
-Templates don't support warm pools in `v1alpha1`. The gateway creates a warm
-pool from a template's startup settings, `ready_within` and `max_burst`
-(<https://github.com/ai-openshell/openshell/pull/5518>), and a pool serves
-only its own template. Templates without these settings have no pool, so old
-revisions cost nothing. If a later `spec.startup` field adds them:
-
-- Only the latest revision has startup settings. When the controller
-  publishes a revision, it removes the settings from the previous one, and the
-  gateway drains that pool. Running sandboxes aren't affected.
-- The controller deletes old revisions that no sandbox uses.
-- A new revision starts with an empty pool, so frequent template changes
-  reduce the benefit of warm pools.
+Templates don't support warm pools in `v1alpha1`. A gateway warm pool
+(<https://github.com/ai-openshell/openshell/pull/5518>) serves only one
+template, so a later `spec.startup` field would keep startup settings only on
+the latest revision, which drains the previous revision's pool, and would delete
+revisions that no sandbox uses.
 
 **`OpenShellProvider`** declares a provider whose credentials and refresh
 material come from Kubernetes Secrets. The resource never holds a value, and
@@ -275,22 +236,16 @@ kubectl label namespace agents openshell.ai/workspace=agents
   report `WorkspaceConflict`. Resource names are unique only within a
   namespace, so two namespaces in one workspace could overwrite each other's
   objects.
-- **Each namespace has one workspace.** Kubernetes RBAC on the namespace is
-  then the workspace's access control. A Role can't tell workspaces apart
-  within a namespace, so mapping several workspaces to one namespace would
-  give everyone who can write to it access to all of them, and their
-  providers would share its Secrets. This RFC defers it until a use case needs
-  it, such as one team with several workspaces. It can be added without
-  changing existing resources: an optional, immutable `spec.workspace` that
-  defaults to the label's workspace, and a namespace annotation that lists
-  the other workspaces the namespace may use. Each workspace would still
-  have one namespace, so gateway names and cleanup stay the same.
-- **The workspace must exist.** A platform administrator creates it and adds
-  the controller's identity as a workspace member with the admin role, which
-  templates and providers need. Both steps can run from Git, for example as a
-  Job that Argo CD or Flux applies with the namespace. Until then, resources
-  report `WorkspaceNotFound` or `WorkspaceForbidden`. The controller never
-  creates or deletes workspaces, so it doesn't need the platform admin role.
+- **Each namespace has one workspace.** Kubernetes RBAC on the namespace is then
+  the workspace's access control. A Role can't tell workspaces apart within a
+  namespace, and their providers would share its Secrets. An optional, immutable
+  `spec.workspace` could add more workspaces later without changing existing
+  resources.
+- **The workspace must exist.** A platform administrator creates it and adds the
+  controller's identity as a member with the admin role, which templates and
+  providers need, for example from a Job that Argo CD or Flux runs. Until then,
+  resources report `WorkspaceNotFound` or `WorkspaceForbidden`. The controller
+  never creates or deletes workspaces.
 - **An admission policy enforces opt-in.** The chart includes a
   ValidatingAdmissionPolicy that rejects OpenShell resources in namespaces
   without a valid label.
@@ -366,10 +321,9 @@ status:
 - **`name`** is the value the manager sets in the
   `kubernetes.openshell.ai/manager` label of each object it creates. Names
   are unique in a workspace, and `sandbox-controller` is reserved.
-- **`provider` and `subject`** identify the caller the way the gateway's
-  authentication does: the client certificate CN for `mtls`, the token's
-  `sub` claim for `oidc`, and likewise for `cloudflare_access` and
-  `local_dev`.
+- **`provider` and `subject`** identify the caller as the gateway authenticates
+  it, such as the client certificate CN for `mtls` or the token's `sub` claim
+  for `oidc`.
 - **`scopes`** lists the kinds the manager may write: `sandboxes`,
   `templates`, or `providers`. `providers` also lets the manager attach and
   detach the providers it owns on any sandbox in the workspace, including the
@@ -389,78 +343,54 @@ instead of undoing it; see [Drift detection](#drift-detection).
 
 #### The sandbox guard
 
-The sandbox guard enforces ownership as a gateway interceptor in the
-`validate` phase, through the gateway's existing interceptor framework. It
-doesn't change requests.
+The sandbox guard enforces ownership as a gateway interceptor in the `validate`
+phase. It doesn't change requests.
 
-- **Where it runs.** It's a separate Deployment, `<release>-guard`, from
-  the controller's image and chart, with two replicas, a
-  PodDisruptionBudget, and a NetworkPolicy that admits only the gateway. It
-  watches the same resources as the controller, so it decides from its cache.
-  It's separate from the controller so that it serves on every replica, not
-  only the leader, and a controller restart doesn't block gateway writes.
+- **Where it runs.** It's a separate Deployment, `<release>-guard`, with two
+  replicas, a PodDisruptionBudget, and a NetworkPolicy that admits only the
+  gateway. It decides from an informer cache and serves on every replica, so a
+  controller restart doesn't block gateway writes.
 - **How it's called.** The gateway registers it with
-  `[[openshell.gateway.interceptors]]`, `failure_policy = "fail_closed"`, and
-  a binding for each write method. The chart prints the TOML to add to the
-  gateway configuration. Registration is static, so adding the guard restarts
-  the gateway.
-- **How it authenticates the gateway.** It serves HTTPS with a certificate
-  from cert-manager, and the gateway trusts it with `tls_ca_cert_path`. Each
-  call carries a short-lived token that the gateway signs. The guard checks
-  its signature with the gateway's published keys, its issuer, and its
-  audience, which defaults to the gateway's derived value,
-  `urn:openshell:extension:interceptor:sandbox-guard`. It answers `Describe`
-  without a token, because the manifest isn't secret and the gateway calls it
-  before its keys are published.
-- **How it knows the caller.** The gateway passes the authenticated
-  principal. The guard matches its provider and subject against the
-  controller's identity and the managers, and its roles against break glass.
-- **How it knows the owner.** For a create, it checks the owner label in the
-  request. For other writes by a manager, it reads the label from
-  `current_state` when the gateway sends it, and otherwise from the gateway
-  with `GetSandbox`, `GetProvider`, or `GetSandboxTemplate`, using the
-  controller's credentials. A failed lookup fails closed. Callers that
-  aren't managers are rejected without a lookup.
-  <https://github.com/ai-openshell/openshell/issues/6528> asks the gateway to
-  send the current metadata, not the full object, of each object a write
-  touches, including the provider of an attach or detach, so the guard
-  doesn't need to look up sandboxes. It still looks up the provider of an
-  attach or detach.
-- **What it sees.** Today the framework lets interceptors see sandbox,
-  provider, and policy writes, but not template, workspace, or membership
-  writes, and it doesn't pass an object's current state. A small core change
-  adds `CreateSandboxTemplate`, `DeleteSandboxTemplate`, `DeleteWorkspace`,
-  `AddWorkspaceMember`, and `RemoveWorkspaceMember` to the allowed methods,
-  and sends `current_state` as the object's metadata only, plus the
-  provider's metadata for `AttachSandboxProvider` and
-  `DetachSandboxProvider`. Until it ships, the
-  guard doesn't protect templates or workspace membership, and the controller
-  detects template drift.
+  `[[openshell.gateway.interceptors]]` and `failure_policy = "fail_closed"`, and
+  the chart prints that TOML. Registration is static, so adding the guard
+  restarts the gateway.
+- **How it authenticates the gateway.** It serves HTTPS with a cert-manager
+  certificate, and checks each call's gateway-signed token against the gateway's
+  published keys, issuer, and audience,
+  `urn:openshell:extension:interceptor:sandbox-guard`. `Describe` needs no
+  token, because the gateway calls it before publishing its keys.
+- **How it knows the caller.** The gateway passes the authenticated principal.
+  The guard matches its provider and subject against the controller and the
+  managers, and its roles against break glass.
+- **How it knows the owner.** For a create, from the owner label in the request.
+  For a manager's other writes, from `current_state`, or from the gateway with
+  `GetSandbox`, `GetProvider`, or `GetSandboxTemplate`. A failed lookup fails
+  closed. Callers that aren't managers are rejected without a lookup.
+- **What it sees.** Today interceptors see sandbox, provider, and policy writes,
+  but not template, workspace, or membership writes, and get no current state.
+  <https://github.com/ai-openshell/openshell/issues/6528> adds
+  `CreateSandboxTemplate`, `DeleteSandboxTemplate`, `DeleteWorkspace`,
+  `AddWorkspaceMember`, and `RemoveWorkspaceMember`, and sends each object's
+  metadata as `current_state`, plus the provider's for `AttachSandboxProvider`
+  and `DetachSandboxProvider`. Until it ships, the guard doesn't protect
+  templates or membership, and the controller reports template drift.
 
-The controller checks that the guard is active instead of trusting the chart.
-Every few minutes it deletes a reserved sandbox name that never exists,
-`openshell-guard-probe-<random>`, after checking that it doesn't exist. The
-guard rejects the request with a message that echoes the random value; a gateway
-without the guard reports `NotFound`. The result sets `status.enforcement` on
-each `OpenShellWorkspaceConfig` and the `openshell_controller_enforcement`
+Every few minutes the controller deletes a reserved sandbox name that never
+exists, `openshell-guard-probe-<random>`. The guard rejects it with a message
+that echoes the random value; a gateway without the guard reports `NotFound`.
+The result sets `status.enforcement` and the `openshell_controller_enforcement`
 metric.
 
 #### Without the guard
 
-The guard is optional. Without it, the gateway accepts any authorized write,
-and the controller detects and reports changes made outside it but can't
-prevent them. That suits a single team, or a first evaluation. Install the
-guard where other people or services can write to the gateway.
+Without the guard, the gateway accepts any authorized write, and the controller
+reports changes made outside it but can't prevent them. That suits a single team
+or an evaluation. Install the guard where other people or services can write to
+the gateway.
 
-Roles still apply either way. The controller needs the workspace admin role
-to manage templates and providers.
-
-#### Policy advisor drafts
-
-Approving a policy advisor draft changes a running sandbox's policy. With the
-guard, the guard rejects it for the controller's sandboxes. Without the guard,
-the controller reports it as drift. To allow a rule for a declared sandbox,
-add it to the sandbox's policy in Git.
+Approving a policy advisor draft for a declared sandbox is such a change: the
+guard rejects it, or the controller reports drift. Add the rule to the sandbox's
+policy in Git instead.
 
 ### Status and drift
 
@@ -507,8 +437,8 @@ sequenceDiagram
 - **Errors.** Resources report reasons such as `TemplateNotFound`,
   `PolicyInvalid`, `SecretNotFound`, `SecretsForbidden`, `WorkspaceConflict`,
   `WorkspaceNotFound`, `WorkspaceForbidden`, `NamespaceNotEnabled`, and
-  `CreateRejected`. The
-  controller's `/readyz` endpoint reports problems an administrator must fix.
+  `CreateRejected`. The controller's `/readyz` endpoint reports problems an
+  administrator must fix.
 - **Load.** While a sandbox starts or stops, the controller follows the
   gateway's `WatchSandbox` stream, so `gatewayPhase` updates within seconds.
   It checks other sandboxes every 2 minutes, writes status only when it
@@ -517,10 +447,9 @@ sequenceDiagram
 
 #### Sandbox availability
 
-`Ready` doesn't show that the agent is running: a process can crash and
-restart, or run without the policy it needs. Each
-`OpenShellSandbox` has a second condition, `Available`, like a Deployment's.
-GitOps health checks read `Available` instead of `Ready`.
+`Ready` doesn't show that the agent is running: a process can crash and restart,
+or run without its policy. Each `OpenShellSandbox` has a second condition,
+`Available`, like a Deployment's, for GitOps health checks.
 
 The controller sets `Available` from the `WatchSandbox` stream it already
 follows, so it adds no gateway calls. `Available` is `True` when:
@@ -536,19 +465,16 @@ follows, so it adds no gateway calls. `Available` is `True` when:
 Otherwise it's `False`, with a reason such as `Starting`, `CrashLooping`,
 `PolicyNotLoaded`, `EndpointUnreachable`, or `GatewayNotReady`. A stopped,
 suspended, or completed sandbox reports `True` with reason `Stopped`,
-`Suspended`, or `Completed`, so stopping a sandbox doesn't change application
-health.
+`Suspended`, or `Completed`.
 
 `OpenShellSandboxTemplate` status reports how many sandboxes run the latest
 revision and how many of them are `Available`, so a GitOps tool can wait for
 a template change to roll out.
 
-Health checks should read `Available` only when `observedGeneration` matches
-the resource's generation: a Lua health check in Argo CD, or a CEL expression
-in `healthCheckExprs` in Flux 2.5 and later. To test the agent with a real
-request, such as a test prompt, run a hook once per application, for example
-an Argo CD PostSync Job or a Flux post-deployment test that calls
-`openshell sandbox exec`.
+Health checks should read `Available` only when `observedGeneration` matches the
+resource's generation, with a Lua check in Argo CD or `healthCheckExprs` in Flux
+2.5 and later. To test the agent with a real request, run an Argo CD PostSync
+Job or a Flux post-deployment test that calls `openshell sandbox exec`.
 
 #### Drift detection
 
@@ -609,11 +535,9 @@ by the External Secrets Operator.
 - **Values stay private.** Status, events, and errors never include values,
   and the controller never calls `RevealSecret`.
 - **Access to OpenShell resources is cluster-wide.** Deleting a namespace
-  deletes its RoleBindings in no particular order. If the controller's access
-  to its own resources were namespaced, it could lose it before removing its
-  finalizers, and the namespace would never finish deleting. The cluster-wide
-  grant covers only `sandbox.openshell.ai` resources and namespaces. Deleting
-  resources doesn't need Secrets.
+  removes its RoleBindings in no particular order, so namespaced access could
+  disappear before the controller removes its finalizers. The cluster-wide grant
+  covers only `sandbox.openshell.ai` resources and namespaces.
 
 Refresh material that many providers share, such as one OAuth client secret,
 belongs in workspace secrets from
@@ -655,52 +579,17 @@ controller passes its end-to-end checks against a released gateway.
 
 1. **Repository.** Create `ai-openshell/kubernetes-controllers` with one Go
    module for each component: the sandbox controller and, later, the gateway
-   operator proposed in <https://github.com/ai-openshell/openshell/issues/5847>.
-   The operator installs the gateway's Helm chart, so it releases whenever
-   that chart changes, which is more often than the sandbox controller. Go
-   with controller-runtime is the usual toolchain for Kubernetes controllers,
-   and the Go SDK is published and versioned. A Rust controller in the core
-   repository, as an earlier prototype was, would release with the gateway:
-
-   ```text
-   kubernetes-controllers/
-   ├── go.work                     joins the modules for local development
-   ├── Makefile                    runs a target in every component
-   ├── sandbox-controller/         module …/kubernetes-controllers/sandbox-controller
-   │   ├── api/v1alpha1/           sandbox.openshell.ai
-   │   ├── cmd/  internal/  config/
-   │   ├── chart/                  openshell-sandbox-controller
-   │   └── Dockerfile
-   ├── gateway-operator/           module …/kubernetes-controllers/gateway-operator
-   │   ├── api/v1alpha1/           operator.openshell.ai
-   │   └── chart/                  pins the gateway chart version it installs
-   ├── tools/                      module that pins controller-gen for every component
-   ├── test/e2e/                   a suite for each component, and one for both together
-   ├── examples/
-   └── hack/                       scripts that every component uses
-   ```
-
-   - **Releases.** A tag such as `sandbox-controller/v0.1.0` publishes that
-     component's image and chart, and it's also the Go module version tag.
-   - **Reuse.** Components never import each other: CI builds each module
-     with `GOWORK=off`, and a lint rule blocks such imports in the workspace.
-     Code that isn't specific to Kubernetes, such as dialing the gateway and
-     reloading rotated credentials, moves to the Go SDK. A shared module
-     holds Kubernetes helpers only once a second component needs them.
-     Components use each other through published images and charts.
-   - **CI.** One reusable workflow checks a component: build, tests, lint,
-     generated files, the chart, and the image. CI runs it for each component
-     that a change touches, or for all of them when shared files such as
-     `hack/` or `tools/` change. A single job reports the result, for branch
-     protection.
-   - **End-to-end tests.** They share the kind, cert-manager, and gateway
-     setup, and run against a released gateway.
+   operator proposed in <https://github.com/ai-openshell/openshell/issues/5847>,
+   which releases with the gateway's chart. Each component has its own release
+   tag, image, and chart, components never import each other, and CI checks each
+   component that a change touches. Go fits because controller-runtime is the
+   usual toolchain and the Go SDK is published; a Rust controller in the core
+   repository, as an earlier prototype was, would release with the gateway.
 2. **Controller.** Add the three namespaced resources, the request journal,
    namespace opt-in, Secret handling, status streams, the `Available` condition,
-   template rollout status, leader election, and
-   credential reload, with controller-runtime. Test reconciliation against
-   a fake gateway, including lost responses, restarts, rejected changes, and
-   deletion.
+   template rollout status, leader election, and credential reload. Test
+   reconciliation against a fake gateway, including lost responses, restarts,
+   rejected changes, and deletion.
 3. **Drift detection.** Record the applied policy version and provider
    configuration in `status.applied`, add the `InSync` condition, the
    `DriftDetected` event, the metric, and the `openshell.ai/reapply`
@@ -713,13 +602,9 @@ controller passes its end-to-end checks against a released gateway.
    `openshell-sandbox-controller` chart. CI checks that the chart's CRDs and
    RBAC match the code. A Helm test in kind covers install, leader failover,
    credential rotation, namespace opt-in, the guard, and readiness.
-6. **Core.** In the core repository, let interceptors see
-   `CreateSandboxTemplate`, `DeleteSandboxTemplate`, `DeleteWorkspace`,
-   `AddWorkspaceMember`, and `RemoveWorkspaceMember`, and send
-   `current_state` as object metadata only. Add a Kubernetes sandbox
-   resources page to the core docs that links to the controller's docs, and
-   rows in the `debug-openshell-cluster` skill. Nothing else in the gateway
-   changes.
+6. **Core.** Implement <https://github.com/ai-openshell/openshell/issues/6528>.
+   Add a Kubernetes sandbox resources page to the core docs that links to the
+   controller's docs, and rows in the `debug-openshell-cluster` skill.
 7. **End-to-end tests.** Run the full stack in a kind cluster with a network
    plugin that enforces NetworkPolicy, such as Cilium. Check that the
    sandbox's workload pod can't connect out directly, that deleting a
@@ -736,39 +621,18 @@ Possible follow-ups after the first release:
   [Workspace managers in the gateway](#workspace-managers-in-the-gateway).
 - **Adopting a workspace.** Taking over a workspace that people already use,
   with its existing objects.
-- **Policy validation.** A gateway RPC that validates a sandbox policy
-  without applying it. Until then, the controller checks policies with the
-  same rules as the CLI's policy parser.
-- **Template updates.** A `templateUpdatePolicy` field that decides what
-  happens to an existing sandbox when its template publishes a new revision:
-  `Never`, the default, keeps the revision it started with; `InPlace` stops
-  the sandbox, updates it with the gateway's `UpdateSandbox` RPC
-  (<https://github.com/ai-openshell/openshell/pull/4873>), and starts it
-  again, keeping its ID and persistent storage; and `Recreate` deletes and
-  recreates it for changes that `UpdateSandbox` can't apply, such as
-  resources.
-- **A read-only runtime view.** A `SandboxRuntime` resource in its own API
-  group, such as `runtime.openshell.ai`, served by an aggregated API server
-  that reads live state from the gateway, like metrics-server serves
-  `PodMetrics`. It would show phase, restarts, endpoints, and sandboxes that
-  the controller doesn't manage, such as session sandboxes, without etcd
-  writes. It would replace `gatewayPhase`.
-
-  It's deferred because an aggregated API server is in the cluster's
-  discovery path. While it's down, discovery for its API group fails, clients
-  that list all API groups report errors, and namespace deletion stops with
-  `NamespaceDeletionDiscoveryFailure`. CRDs don't have this problem, because
-  kube-apiserver serves them. The server would need:
-
-  - At least two replicas, a PodDisruptionBudget, and anti-affinity.
-  - To keep serving when the gateway is down, returning stale or empty data
-    with a condition instead of an error.
-  - Read-only access, which avoids admission and writes.
-  - Delegated authentication, SubjectAccessReview authorization, and an
-    exclusion for its API group in GitOps tools.
-
-  The first release doesn't need it: `Available` and `gatewayPhase` cover
-  status.
+- **Policy validation.** A gateway RPC that validates a sandbox policy without
+  applying it. Until then, the controller checks policies with the CLI's rules.
+- **Template updates.** A `templateUpdatePolicy` field: `Never`, the default;
+  `InPlace`, which updates a stopped sandbox with `UpdateSandbox`
+  (<https://github.com/ai-openshell/openshell/pull/4873>) and keeps its ID and
+  storage; and `Recreate`, for changes that `UpdateSandbox` can't apply.
+- **A read-only runtime view.** A `SandboxRuntime` resource served by an
+  aggregated API server that reads live state from the gateway, like
+  metrics-server serves `PodMetrics`, including sandboxes that the controller
+  doesn't manage. It's deferred because an aggregated server is in the cluster's
+  discovery path: while it's down, discovery and namespace deletion fail.
+  `Available` and `gatewayPhase` cover status for now.
 
 The API starts at `v1alpha1`, so fields can change before `v1beta1` without
 conversion webhooks. Moving to `v1beta1` needs a load test that confirms the
@@ -846,43 +710,28 @@ editing them would bypass the gateway.
 
 ### Workspace managers in the gateway
 
-An earlier version of this RFC put ownership in the gateway. Two gateway
-settings, `workspace_managers` and `workspace_provisioners`, listed the
-identities allowed to change each workspace. The gateway enforced them on
-every write, recorded each object's creator for scoped managers, showed the
-managers in `openshell workspace get`, and let the controller create
-workspaces. A new `expected_sandbox_id` field made deletes safe.
-
-That design suited a controller that released with the gateway, and its check
-runs inside the gateway's transaction, so it can't race, and every client sees
-ownership. Once the controller moved to its own repository, it cost more than
-it gave:
+Gateway settings such as `workspace_managers` could list who may change each
+workspace, and the gateway would enforce them on every write. The check would
+run inside the gateway's transaction, so it can't race, and every client would
+see ownership. But:
 
 - **Version coupling.** The controller would work only with gateways that have
-  the settings, so its first release would wait on a core release, and every
-  change to ownership would need both.
+  the settings, and every ownership change would need a core release.
 - **Core surface.** About 1,800 lines of authorization, storage, and
   configuration in the gateway, and new public fields, for a feature only
   Kubernetes users need.
-- **Configuration in two places.** Managers lived in gateway TOML, which
+- **Configuration in two places.** Managers would live in gateway TOML, which
   needs a gateway restart and isn't in Git with the namespace.
 
-The layered design keeps the core unchanged except for the interceptor change,
-works with released gateways, keeps ownership in Kubernetes resources next to
-what they govern, and makes enforcement a choice instead of a requirement. Its
-costs are the guard in the write path and a short race between the guard's check
-and the gateway's commit. Gateway-native managers remain a follow-up, with the
-same fields as `OpenShellWorkspaceConfig`, if users outside Kubernetes need
-them.
+Gateway-native managers remain a follow-up, with the same fields as
+`OpenShellWorkspaceConfig`, if users outside Kubernetes need them.
 
 ### Other enforcement designs
 
-An earlier draft gave each scoped manager a required `namePrefix` and decided
-ownership from the name alone. That turned names into an access-control
-mechanism: every manager had to follow a naming rule, administrators had to
-keep prefixes from overlapping, and nothing recorded the owner on the object.
-Gateway objects already carry labels, so every object now carries an
-immutable owner label.
+A required `namePrefix` for each manager would decide ownership from names
+alone, with no lookups. But it makes names an access-control mechanism that
+every manager must follow and administrators must keep from overlapping, and
+nothing records the owner on the object. Owner labels do.
 
 Kyverno, Gatekeeper, and ValidatingAdmissionPolicy check Kubernetes requests,
 not gateway API calls, so they can't stop a CLI write. A general policy engine
