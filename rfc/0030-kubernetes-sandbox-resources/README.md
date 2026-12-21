@@ -14,7 +14,7 @@ links:
   - https://github.com/ai-openshell/openshell/pull/4873
 ---
 
-# RFC 0030 - Kubernetes Resources for Sandboxes, Templates, and Providers
+# RFC 0030 - Kubernetes Sandbox Resources
 
 <!--
 See rfc/README.md for the full RFC process and state definitions. Do not
@@ -91,17 +91,14 @@ public API and interceptor framework.
   <https://github.com/ai-openshell/openshell/issues/5847> proposes an operator
   for that. The controller works with a gateway installed by the Helm chart,
   the operator, or any other way.
-- **Sandboxes created on demand.** Sandboxes created per user, session, or
-  conversation stay on the gateway API and never become Kubernetes resources,
-  so etcd grows with the number of declared agents, not with traffic.
-- **Mirroring gateway objects into Kubernetes.** Sandboxes created through the
-  gateway API in other workspaces don't get resources.
-- **Creating workspaces.** A platform administrator creates each workspace and
-  grants the controller access to it, for example from a Job that Argo CD or
-  Flux runs. The controller doesn't need the platform admin role.
-- **Taking over a workspace in use.** Labeling a namespace hands the whole
-  workspace to the controller and its managers. A way to adopt a workspace
-  that people already use, with its existing objects, can come later.
+- **Sandboxes created on demand or through the gateway API.** Sandboxes
+  created per user, session, or conversation, and sandboxes in other
+  workspaces, never become Kubernetes resources, so etcd grows with the number
+  of declared agents, not with traffic.
+- **Creating or adopting workspaces.** A platform administrator creates each
+  workspace and grants the controller access to it, so the controller doesn't
+  need the platform admin role. Adopting a workspace that people already use,
+  with its existing objects, can come later.
 - **Ownership in the gateway.** Gateway-native workspace managers can come
   later; see
   [Workspace managers in the gateway](#workspace-managers-in-the-gateway).
@@ -464,39 +461,9 @@ guard, the guard rejects it for the controller's sandboxes. Without the guard,
 the controller reports it as drift. To allow a rule for a declared sandbox,
 add it to the sandbox's policy in Git.
 
-### Drift detection
+### Status and drift
 
-Drift detection is always on. The controller compares the gateway's state
-with what it last applied, which `status.applied` records, not with the spec.
-So a provider that another manager attached is never treated as drift, and a
-spec change that the controller hasn't applied yet isn't reported.
-
-| Resource | Check | Reason |
-|---|---|---|
-| `OpenShellSandbox` | The policy version differs from the one the controller applied. | `PolicyChangedOutOfBand` |
-| `OpenShellSandbox` | A provider that the controller attached is detached. | `ProviderDetachedOutOfBand` |
-| `OpenShellSandbox` | The sandbox is stopped or running against `status.applied.stopped`. | `StoppedOutOfBand` |
-| `OpenShellSandbox` | The sandbox is gone, or another sandbox has its name. | `SandboxMissing`, `IdentityMismatch` |
-| `OpenShellProvider` | The provider is gone, or its type, configuration, or credential keys differ. | `ProviderChangedOutOfBand` |
-| `OpenShellSandboxTemplate` | The current revision is gone. | `RevisionMissing` |
-
-The controller can't compare credential values, because the gateway never
-returns them. It checks providers and templates every few minutes, and
-sandboxes from the `WatchSandbox` stream it already follows.
-
-- **Reporting.** Each resource has an `InSync` condition with the reason, the
-  controller emits a `DriftDetected` event, and the
-  `openshell_controller_drift_total` metric counts each reason.
-- **No automatic repair.** The controller doesn't undo drift. Without the
-  guard, repairing it would start a loop with the other writer, which is the
-  split-brain this design avoids. To restore the declared state, fix the
-  cause and annotate the resource with `openshell.ai/reapply`; the controller
-  applies the spec once and removes the annotation. The controller never
-  recreates a deleted sandbox, so an emergency delete sticks.
-- **With the guard,** drift comes only from break glass, from writes the
-  guard can't see yet, or from the gateway itself, so it should be rare.
-
-### Reconciliation, status, and deletion
+#### Reconciliation, status, and deletion
 
 The controller records its progress in each resource's status, so a crash,
 restart, or leader change doesn't duplicate or lose work.
@@ -547,7 +514,7 @@ sequenceDiagram
   changes, and reconciles at most 16 resources at a time. A flag turns off
   `gatewayPhase`, so stopping and starting sandboxes causes no status writes.
 
-### Sandbox availability
+#### Sandbox availability
 
 `Ready` doesn't show that the agent is running: a process can crash and
 restart, or run without the policy it needs. Each
@@ -582,7 +549,41 @@ request, such as a test prompt, run a hook once per application, for example
 an Argo CD PostSync Job or a Flux post-deployment test that calls
 `openshell sandbox exec`.
 
-### Secrets
+#### Drift detection
+
+Drift detection is always on. The controller compares the gateway's state
+with what it last applied, which `status.applied` records, not with the spec.
+So a provider that another manager attached is never treated as drift, and a
+spec change that the controller hasn't applied yet isn't reported.
+
+| Resource | Check | Reason |
+|---|---|---|
+| `OpenShellSandbox` | The policy version differs from the one the controller applied. | `PolicyChangedOutOfBand` |
+| `OpenShellSandbox` | A provider that the controller attached is detached. | `ProviderDetachedOutOfBand` |
+| `OpenShellSandbox` | The sandbox is stopped or running against `status.applied.stopped`. | `StoppedOutOfBand` |
+| `OpenShellSandbox` | The sandbox is gone, or another sandbox has its name. | `SandboxMissing`, `IdentityMismatch` |
+| `OpenShellProvider` | The provider is gone, or its type, configuration, or credential keys differ. | `ProviderChangedOutOfBand` |
+| `OpenShellSandboxTemplate` | The current revision is gone. | `RevisionMissing` |
+
+The controller can't compare credential values, because the gateway never
+returns them. It checks providers and templates every few minutes, and
+sandboxes from the `WatchSandbox` stream it already follows.
+
+- **Reporting.** Each resource has an `InSync` condition with the reason, the
+  controller emits a `DriftDetected` event, and the
+  `openshell_controller_drift_total` metric counts each reason.
+- **No automatic repair.** The controller doesn't undo drift. Without the
+  guard, repairing it would start a loop with the other writer, which is the
+  split-brain this design avoids. To restore the declared state, fix the
+  cause and annotate the resource with `openshell.ai/reapply`; the controller
+  applies the spec once and removes the annotation. The controller never
+  recreates a deleted sandbox, so an emergency delete sticks.
+- **With the guard,** drift comes only from break glass, from writes the
+  guard can't see yet, or from the gateway itself, so it should be rare.
+
+### Secrets and packaging
+
+#### Secrets
 
 Kubernetes Secrets hold credential values, often synced from a secret manager
 by the External Secrets Operator.
@@ -618,7 +619,7 @@ belongs in workspace secrets from
 [RFC 0024](../0024-workspace-secrets/README.md). A resource for them can
 follow once that RFC lands.
 
-### Packaging and operations
+#### Packaging and operations
 
 The controller ships as a container image and a Helm chart from the
 `ai-openshell/kubernetes-controllers` repository. The chart installs
@@ -655,7 +656,10 @@ controller passes its end-to-end checks against a released gateway.
    module for each component: the sandbox controller and, later, the gateway
    operator proposed in <https://github.com/ai-openshell/openshell/issues/5847>.
    The operator installs the gateway's Helm chart, so it releases whenever
-   that chart changes, which is more often than the sandbox controller:
+   that chart changes, which is more often than the sandbox controller. Go
+   with controller-runtime is the usual toolchain for Kubernetes controllers,
+   and the Go SDK is published and versioned. A Rust controller in the core
+   repository, as an earlier prototype was, would release with the gateway:
 
    ```text
    kubernetes-controllers/
@@ -775,15 +779,17 @@ numbers in [Risks](#risks).
   gateway stores what it applied. With the guard, only owners write, and break
   glass still makes them differ. Without the guard, anyone with access can.
   Either way, the controller reports the difference instead of undoing it.
+  Errors that only the gateway detects, such as an invalid policy, appear as
+  conditions after `kubectl apply` succeeds; the CRD schema and CEL rules
+  catch structural errors at admission.
 - **The guard is in the write path.** The guard fails closed, so while it's
   unavailable the gateway rejects every write that it's bound to, in every
   workspace, not only managed ones, and the gateway doesn't start. Two
-  replicas, a PodDisruptionBudget, and a short timeout reduce this. The
-  guard's docs describe how to remove its registration in an emergency.
-- **The guard sees only what the framework passes.** Until the core change
-  ships, template and membership writes aren't guarded. The guard reads a
-  sandbox's owner label just before the gateway commits a write, so a sandbox
-  replaced in that short gap isn't caught.
+  replicas, a PodDisruptionBudget, and a short timeout reduce this, and the
+  guard's docs describe how to remove its registration in an emergency. It
+  also sees only what the framework passes: until the core change ships,
+  template and membership writes aren't guarded, and a sandbox replaced
+  between the guard's label check and the gateway's commit isn't caught.
 - **Deletion depends on the controller.** Finalizers block deletion until the
   controller removes the gateway object, so a controller outage blocks
   namespace deletion. A create that the gateway rejected or never received
@@ -802,10 +808,6 @@ numbers in [Risks](#risks).
   has a Pod and an `agents.x-k8s.io/Sandbox` object, so this adds little.
   On-demand sandboxes stay out of Kubernetes. A load test must confirm these
   numbers.
-- **Some errors appear after apply.** Errors that only the gateway detects,
-  such as an invalid policy, appear as conditions rather than `kubectl apply`
-  failures. The CRD schema and CEL rules catch structural errors at
-  admission.
 - **More to maintain.** The project takes on a controller, a chart, a second
   repository in Go, and a Kubernetes API with compatibility commitments once
   it leaves alpha. The controller uses only the published Go SDK, so a gateway
@@ -813,55 +815,33 @@ numbers in [Risks](#risks).
 
 ## Alternatives
 
-### An aggregated API server in the gateway
-
-Proposed in <https://github.com/ai-openshell/openshell/issues/5062>. It stores
-nothing in etcd and has one source of truth. But a cluster can register only
-one server per API group and version, so it can't serve several gateways. If
-the gateway is down, discovery and namespace deletion stop, and watch,
-server-side apply, and admission need custom work. An aggregated server suits
-a read-only runtime view, not the declared spec; see the follow-ups in
-[Implementation plan](#implementation-plan).
-
-### The driver's `agents.x-k8s.io/Sandbox` objects
-
-The Kubernetes driver already creates these objects, but they describe pods,
-the driver owns them, and they exist only on the Kubernetes driver. They can't
-hold policy, providers, or templates, and editing them would bypass the
-gateway.
-
-### The controller in Rust, in the core repository
-
-An earlier prototype took this approach. Building the controller with the
-gateway catches API changes in one CI run and reuses the gateway's policy
-parser. But the controller and a gateway operator should release separately
-from the gateway, and the Rust crates aren't published, so a separate Rust
-repository would pin git dependencies on the core repository. The Go SDK is
-published and versioned, and Go with controller-runtime is the usual toolchain
-for Kubernetes controllers and operators.
-
-### One Go module for every component
-
-One module is simpler: one `go.mod`, one CI job, and shared packages under
-`internal/`. But the gateway operator follows the gateway's Helm chart and
-releases more often than the sandbox controller. In one module, a Go module
-version would cover both, their dependency upgrades would move together, and
-anyone importing the sandbox API would also pull in the operator's
-dependencies.
-
-### Running the CLI from CI, or doing nothing
+### Doing nothing, or declarative apply in the gateway
 
 Teams can keep calling the CLI from pipelines. This needs no new code, but
 gives no drift detection, self-heal, health, or admission policy, and keeps
 access control in the gateway instead of namespace RBAC.
-
-### Declarative apply in the gateway first
 
 `openshell apply -f`, with the gateway handling retries, would also serve
 users outside Kubernetes. It needs the gateway database to store declared
 specs and revisions. Current demand is Kubernetes GitOps, so this RFC keeps
 that work in the controller. If the gateway adds declarative apply later, it
 can take over retries from the controller without changing the resources.
+
+### Serving gateway objects in Kubernetes
+
+An aggregated API server in the gateway, proposed in
+<https://github.com/ai-openshell/openshell/issues/5062>, stores nothing in etcd
+and has one source of truth. But a cluster can register only one server per
+API group and version, so it can't serve several gateways. If the gateway is
+down, discovery and namespace deletion stop, and watch, server-side apply, and
+admission need custom work. An aggregated server suits a read-only runtime
+view, not the declared spec; see the follow-ups in
+[Implementation plan](#implementation-plan).
+
+The Kubernetes driver's `agents.x-k8s.io/Sandbox` objects already exist, but
+they describe pods, the driver owns them, and they exist only on the
+Kubernetes driver. They can't hold policy, providers, or templates, and
+editing them would bypass the gateway.
 
 ### Workspace managers in the gateway
 
@@ -872,13 +852,10 @@ every write, recorded each object's creator for scoped managers, showed the
 managers in `openshell workspace get`, and let the controller create
 workspaces. A new `expected_sandbox_id` field made deletes safe.
 
-That design made sense while the controller was part of the core repository
-and released with the gateway: the gateway and the controller changed
-together, and one release shipped both. It also has real strengths. The
-check runs inside the gateway's transaction, so it sees each object's current
-state and can't race, and ownership is visible to every client.
-
-Once the controller moved to its own repository, it cost more than it gave:
+That design suited a controller that released with the gateway, and its check
+runs inside the gateway's transaction, so it can't race, and every client sees
+ownership. Once the controller moved to its own repository, it cost more than
+it gave:
 
 - **Version coupling.** The controller would work only with gateways that have
   the settings, so its first release would wait on a core release, and every
@@ -892,29 +869,22 @@ Once the controller moved to its own repository, it cost more than it gave:
 The layered design keeps the core unchanged except for the interceptor
 change, works with released gateways, keeps ownership in Kubernetes
 resources next to what they govern, and makes enforcement a choice instead of
-a requirement. Its costs are the guard in the write path and the race that
-the interceptor change closes. Gateway-native managers remain a follow-up,
+a requirement. Its costs are the guard in the write path and a short race
+between the guard's check and the gateway's commit. Gateway-native managers remain a follow-up,
 with the same fields as `OpenShellWorkspace`, if users outside Kubernetes
 need them.
 
-### Name prefixes for scoped managers
+### Other enforcement designs
 
 An earlier draft gave each scoped manager a required `namePrefix` and decided
-ownership from the name alone. That needed no gateway lookups and worked with
-released gateways. It turned names into an access-control mechanism: every
-manager had to follow a naming rule, administrators had to keep prefixes from
-overlapping, and nothing recorded the owner on the object. A later draft
-judged the controller's objects by the names its resources declare and other
-managers' objects by label, which was two rules for one question. Gateway
-objects already carry labels, and tools that manage OpenShell from Git
-already record ownership in them, so every object now carries an immutable
-owner label.
-
-### A policy engine instead of the guard
+ownership from the name alone. That turned names into an access-control
+mechanism: every manager had to follow a naming rule, administrators had to
+keep prefixes from overlapping, and nothing recorded the owner on the object.
+Gateway objects already carry labels, so every object now carries an
+immutable owner label.
 
 Kyverno, Gatekeeper, and ValidatingAdmissionPolicy check Kubernetes requests,
-not gateway API calls, so they can't stop a CLI write. Cedar in OpenShell
-evaluates sandbox policy, not gateway authorization. A general policy engine
+not gateway API calls, so they can't stop a CLI write. A general policy engine
 running as a gateway interceptor could replace the guard, but it would need
 the workspace's managers and break glass from Kubernetes, and owner labels
 from the gateway. The guard supplies both, and a generic CEL interceptor can
