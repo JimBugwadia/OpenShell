@@ -30,7 +30,7 @@ the API group `sandbox.openshell.ai/v1alpha1`:
 - `OpenShellSandbox`
 - `OpenShellSandboxTemplate`
 - `OpenShellProvider`
-- `OpenShellWorkspace`, which is optional and cluster-scoped, and sets a
+- `OpenShellWorkspaceConfig`, which is optional and cluster-scoped, and sets a
   workspace's managers and break glass
 
 You declare long-lived agents in Git, deploy them with Argo CD or Flux,
@@ -159,7 +159,7 @@ graph LR
 
 The three main resources are namespaced, in API group `sandbox.openshell.ai`,
 version `v1alpha1`. A fourth, optional, cluster-scoped resource,
-`OpenShellWorkspace`, configures ownership; see [Ownership and
+`OpenShellWorkspaceConfig`, configures ownership; see [Ownership and
 enforcement](#ownership-and-enforcement). Kubernetes labels, annotations, and
 finalizers use the `openshell.ai/` prefix. Labels on gateway objects use
 `kubernetes.openshell.ai/`. The gateway operator's resources use their own
@@ -171,7 +171,7 @@ one group.
 | `OpenShellSandbox` | `ossbx` | A sandbox. |
 | `OpenShellSandboxTemplate` | `ossbxt` | A template. Each spec change publishes a new revision. |
 | `OpenShellProvider` | `osprov` | A provider. Credentials come from Kubernetes Secrets in the same namespace. |
-| `OpenShellWorkspace` | `osws` | None. Cluster-scoped; sets the managers and break glass for one workspace. |
+| `OpenShellWorkspaceConfig` | `oswc` | None. Cluster-scoped; sets the managers and break glass for one workspace. |
 
 ```yaml
 apiVersion: sandbox.openshell.ai/v1alpha1
@@ -338,14 +338,14 @@ Workspaces that no labeled namespace uses aren't affected.
 #### Other managers
 
 Without configuration, the controller is the only manager. To let another
-service, such as one that creates a provider for each user session, write in
-the workspace, create an `OpenShellWorkspace` with the workspace's name. It's
+service, such as one that creates a provider for each user session, write in the
+workspace, create an `OpenShellWorkspaceConfig` with the workspace's name. It's
 cluster-scoped, so tenants with access only to their namespace can't grant
 themselves access:
 
 ```yaml
 apiVersion: sandbox.openshell.ai/v1alpha1
-kind: OpenShellWorkspace
+kind: OpenShellWorkspaceConfig
 metadata:
   name: agents                  # the gateway workspace
 spec:
@@ -381,11 +381,11 @@ status:
 Operators sometimes need to stop or delete a sandbox they don't own in an
 emergency. `spec.breakGlass` lists the gateway roles that may do so, and the
 operations they may run on objects they don't own. The chart value
-`guard.breakGlass` sets the default for workspaces whose `OpenShellWorkspace`
-doesn't set `spec.breakGlass`, or that have none: role `openshell-admin`,
-operations `StopSandbox` and `DeleteSandbox`. Set `operations: []` to turn break
-glass off. The controller reports what happened instead of undoing it; see
-[Drift detection](#drift-detection).
+`guard.breakGlass` sets the default for workspaces whose
+`OpenShellWorkspaceConfig` doesn't set `spec.breakGlass`, or that have none:
+role `openshell-admin`, operations `StopSandbox` and `DeleteSandbox`. Set
+`operations: []` to turn break glass off. The controller reports what happened
+instead of undoing it; see [Drift detection](#drift-detection).
 
 #### The sandbox guard
 
@@ -442,7 +442,8 @@ Every few minutes it deletes a reserved sandbox name that never exists,
 `openshell-guard-probe-<random>`, after checking that it doesn't exist. The
 guard rejects the request with a message that echoes the random value; a gateway
 without the guard reports `NotFound`. The result sets `status.enforcement` on
-each `OpenShellWorkspace` and the `openshell_controller_enforcement` metric.
+each `OpenShellWorkspaceConfig` and the `openshell_controller_enforcement`
+metric.
 
 #### Without the guard
 
@@ -704,10 +705,10 @@ controller passes its end-to-end checks against a released gateway.
    configuration in `status.applied`, add the `InSync` condition, the
    `DriftDetected` event, the metric, and the `openshell.ai/reapply`
    annotation.
-4. **Sandbox guard.** Add `OpenShellWorkspace`, the guard Deployment, and the
-   enforcement probe. Test that only owners can write in a managed workspace,
-   that break glass works, that unmanaged workspaces are unaffected, and that
-   the controller reports `DetectOnly` without the guard.
+4. **Sandbox guard.** Add `OpenShellWorkspaceConfig`, the guard Deployment, and
+   the enforcement probe. Test that only owners can write in a managed
+   workspace, that break glass works, that unmanaged workspaces are unaffected,
+   and that the controller reports `DetectOnly` without the guard.
 5. **Packaging.** Add the controller image and the
    `openshell-sandbox-controller` chart. CI checks that the chart's CRDs and
    RBAC match the code. A Helm test in kind covers install, leader failover,
@@ -731,7 +732,7 @@ Possible follow-ups after the first release:
 - **Warm pools.** Template startup settings, with the revision rules in
   [Resources](#resources).
 - **Gateway-native managers.** Ownership recorded and enforced in the
-  gateway, with the same `managers` fields as `OpenShellWorkspace`; see
+  gateway, with the same `managers` fields as `OpenShellWorkspaceConfig`; see
   [Workspace managers in the gateway](#workspace-managers-in-the-gateway).
 - **Adopting a workspace.** Taking over a workspace that people already use,
   with its existing objects.
@@ -866,13 +867,13 @@ it gave:
 - **Configuration in two places.** Managers lived in gateway TOML, which
   needs a gateway restart and isn't in Git with the namespace.
 
-The layered design keeps the core unchanged except for the interceptor
-change, works with released gateways, keeps ownership in Kubernetes
-resources next to what they govern, and makes enforcement a choice instead of
-a requirement. Its costs are the guard in the write path and a short race
-between the guard's check and the gateway's commit. Gateway-native managers remain a follow-up,
-with the same fields as `OpenShellWorkspace`, if users outside Kubernetes
-need them.
+The layered design keeps the core unchanged except for the interceptor change,
+works with released gateways, keeps ownership in Kubernetes resources next to
+what they govern, and makes enforcement a choice instead of a requirement. Its
+costs are the guard in the write path and a short race between the guard's check
+and the gateway's commit. Gateway-native managers remain a follow-up, with the
+same fields as `OpenShellWorkspaceConfig`, if users outside Kubernetes need
+them.
 
 ### Other enforcement designs
 
