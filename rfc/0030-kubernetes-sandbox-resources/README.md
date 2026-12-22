@@ -333,8 +333,10 @@ status:
 #### Break glass
 
 Operators sometimes need to stop or delete a sandbox they don't own in an
-emergency. `spec.breakGlass` lists the gateway roles that may do so, and the
-operations they may run on objects they don't own. The chart value
+emergency. `spec.breakGlass` lists the gateway roles and identities that may do
+so, and the operations they may run on objects they don't own. Identities, as
+`provider:subject`, cover gateways that assign no roles, such as an mTLS
+certificate without an organizational unit. The chart value
 `guard.breakGlass` sets the default for workspaces whose
 `OpenShellWorkspaceConfig` doesn't set `spec.breakGlass`, or that have none:
 role `openshell-admin`, operations `StopSandbox` and `DeleteSandbox`. Set
@@ -361,7 +363,7 @@ phase. It doesn't change requests.
   token, because the gateway calls it before publishing its keys.
 - **How it knows the caller.** The gateway passes the authenticated principal.
   The guard matches its provider and subject against the controller and the
-  managers, and its roles against break glass.
+  managers, and its roles and identity against break glass.
 - **How it knows the owner.** For a create, from the owner label in the request.
   For a manager's other writes, from `current_state`, or from the gateway with
   `GetSandbox`, `GetProvider`, or `GetSandboxTemplate`. A failed lookup fails
@@ -493,8 +495,11 @@ spec change that the controller hasn't applied yet isn't reported.
 | `OpenShellSandboxTemplate` | The current revision is gone. | `RevisionMissing` |
 
 The controller can't compare credential values, because the gateway never
-returns them. It checks providers and templates every few minutes, and
-sandboxes from the `WatchSandbox` stream it already follows.
+returns them. It checks providers and templates every few minutes. It follows
+a sandbox's `WatchSandbox` stream only while the sandbox changes state, so it
+sees a change made outside it to a settled sandbox at the next check, every
+two minutes by default. A watch for every settled sandbox would hold one
+stream per sandbox.
 
 - **Reporting.** Each resource has an `InSync` condition with the reason, the
   controller emits a `DriftDetected` event, and the
@@ -608,8 +613,7 @@ controller passes its end-to-end checks against a released gateway.
 7. **End-to-end tests.** Run the full stack in a kind cluster with a network
    plugin that enforces NetworkPolicy, such as Cilium. Check that the
    sandbox's workload pod can't connect out directly, that deleting a
-   namespace removes its gateway objects, that drift is reported, and that
-   Argo CD reports sync, health, self-heal, and prune correctly. Once the
+   namespace removes its gateway objects, and that drift is reported. Once the
    gateway operator exists, it installs the gateway for these tests.
 
 Possible follow-ups after the first release:
@@ -619,6 +623,9 @@ Possible follow-ups after the first release:
 - **Gateway-native managers.** Ownership recorded and enforced in the
   gateway, with the same `managers` fields as `OpenShellWorkspaceConfig`; see
   [Workspace managers in the gateway](#workspace-managers-in-the-gateway).
+- **A workspace watch.** A gateway RPC that streams status changes for every
+  sandbox in a workspace, so the controller sees drift on settled sandboxes
+  at once instead of at its next check.
 - **Adopting a workspace.** Taking over a workspace that people already use,
   with its existing objects.
 - **Policy validation.** A gateway RPC that validates a sandbox policy without
