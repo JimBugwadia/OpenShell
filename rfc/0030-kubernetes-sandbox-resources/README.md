@@ -443,7 +443,7 @@ sequenceDiagram
   administrator must fix.
 - **Load.** While a sandbox starts or stops, the controller follows the
   gateway's `WatchSandbox` stream, so `gatewayPhase` updates within seconds.
-  It checks other sandboxes every 2 minutes, writes status only when it
+  It polls other sandboxes every minute, writes status only when it
   changes, and reconciles at most 16 resources at a time. A flag turns off
   `gatewayPhase`, so stopping and starting sandboxes causes no status writes.
 
@@ -495,10 +495,10 @@ spec change that the controller hasn't applied yet isn't reported.
 | `OpenShellSandboxTemplate` | The current revision is gone. | `RevisionMissing` |
 
 The controller can't compare credential values, because the gateway never
-returns them. It checks providers and templates every few minutes. It follows
-a sandbox's `WatchSandbox` stream only while the sandbox changes state, so it
-sees a change made outside it to a settled sandbox at the next check, every
-minute by default. A watch for every settled sandbox would hold one
+returns them. It polls each settled sandbox, template, and provider every
+minute by default. It follows a sandbox's `WatchSandbox` stream only while
+the sandbox changes state, so it sees a change made outside it to a settled
+sandbox at the next poll. A watch for every settled sandbox would hold one
 stream per sandbox.
 
 - **Reporting.** Each resource has an `InSync` condition with the reason, the
