@@ -498,7 +498,7 @@ The controller can't compare credential values, because the gateway never
 returns them. It checks providers and templates every few minutes. It follows
 a sandbox's `WatchSandbox` stream only while the sandbox changes state, so it
 sees a change made outside it to a settled sandbox at the next check, every
-two minutes by default. A watch for every settled sandbox would hold one
+minute by default. A watch for every settled sandbox would hold one
 stream per sandbox.
 
 - **Reporting.** Each resource has an `InSync` condition with the reason, the
