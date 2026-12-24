@@ -249,6 +249,14 @@ kubectl label namespace agents openshell.ai/workspace=agents
 - **An admission policy enforces opt-in.** The chart includes a
   ValidatingAdmissionPolicy that rejects OpenShell resources in namespaces
   without a valid label.
+- **A namespace keeps its workspace.** Once the label names a valid workspace,
+  a second admission policy rejects changing or removing it. To move a
+  namespace to another workspace, or opt it out, delete the namespace and
+  recreate it. Each sandbox, template, and provider also records its
+  workspace in status before its first gateway call, and deletes use that
+  workspace. If the label changes anyway, for example with the policies
+  turned off, the resource reports `WorkspaceChanged` and makes no gateway
+  calls until the label is restored.
 - **Labeling a namespace is privileged.** The label decides which workspace a
   namespace's resources reach. If tenants can label their own namespaces,
   restrict who can set `openshell.ai/workspace`.
@@ -438,8 +446,8 @@ sequenceDiagram
   a separate condition; see [Sandbox availability](#sandbox-availability).
 - **Errors.** Resources report reasons such as `TemplateNotFound`,
   `PolicyInvalid`, `SecretNotFound`, `SecretsForbidden`, `WorkspaceConflict`,
-  `WorkspaceNotFound`, `WorkspaceForbidden`, `NamespaceNotEnabled`, and
-  `CreateRejected`. The controller's `/readyz` endpoint reports problems an
+  `WorkspaceNotFound`, `WorkspaceForbidden`, `WorkspaceChanged`,
+  `NamespaceNotEnabled`, and `CreateRejected`. The controller's `/readyz` endpoint reports problems an
   administrator must fix.
 - **Load.** While a sandbox starts or stops, the controller follows the
   gateway's `WatchSandbox` stream, so `gatewayPhase` updates within seconds.
@@ -502,8 +510,10 @@ sandbox at the next poll. A watch for every settled sandbox would hold one
 stream per sandbox.
 
 - **Reporting.** Each resource has an `InSync` condition with the reason, the
-  controller emits a `DriftDetected` event, and the
-  `openshell_controller_drift_total` metric counts each reason.
+  controller emits a `DriftDetected` Warning event, and the
+  `openshell_controller_drift_total` metric counts each reason. When
+  `InSync` returns to `True`, a `DriftResolved` Normal event names the
+  resolved reason.
 - **No automatic repair.** The controller doesn't undo drift. Without the
   guard, repairing it would start a loop with the other writer, which is the
   split-brain this design avoids. To restore the declared state, fix the
@@ -597,8 +607,8 @@ controller passes its end-to-end checks against a released gateway.
    rejected changes, and deletion.
 3. **Drift detection.** Record the applied policy version and provider
    configuration in `status.applied`, add the `InSync` condition, the
-   `DriftDetected` event, the metric, and the `openshell.ai/reapply`
-   annotation.
+   `DriftDetected` and `DriftResolved` events, the metric, and the
+   `openshell.ai/reapply` annotation.
 4. **Sandbox guard.** Add `OpenShellWorkspaceConfig`, the guard Deployment, and
    the enforcement probe. Test that only owners can write in a managed
    workspace, that break glass works, that unmanaged workspaces are unaffected,
